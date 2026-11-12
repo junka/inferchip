@@ -1,7 +1,7 @@
 PY ?= python3
 PYTEST ?= $(PY) -m pytest
 
-.PHONY: help budget area power cycles cycles-check synth synth-sky130 sim sim-tile sim-layer sim-vl sim-vl-128 sim-all json test lint clean
+.PHONY: help budget area power cycles cycles-check edge-check synth synth-sky130 sim sim-tile sim-layer sim-vl sim-vl-128 sim-all json test lint clean
 
 help:
 	@echo "infchip — stage 0 (model + spec)"
@@ -11,6 +11,7 @@ help:
 	@echo "  make power    alias for make area"
 	@echo "  make cycles   cycle-level model (stage 1)"
 	@echo "  make cycles-check  measure RTL cycles vs the model (the closed loop)"
+	@echo "  make edge-check  measure tiling (edge) loss on RTL"
 	@echo "  make synth    Yosys synthesis: cell counts, MAC-area check"
 	@echo "  make synth-sky130  same, with real Sky130 cell areas"
 	@echo "  make sim      systolic-array RTL testbench (S=8)"
@@ -53,6 +54,10 @@ sim-vl-128:
 # The closed loop: measured cycles vs predicted, same shape.
 cycles-check:
 	$(PY) sim/run_cycles_check.py
+
+# Measure tiling (edge) loss on RTL and compare with cycles.py's edge term.
+edge-check:
+	$(PY) sim/run_edge_check.py
 
 # Yosys synthesis: generic cell/transistor counts for a PE and small arrays.
 # Gives an independent estimate of area_power.mac_um2 (the largest cost term).

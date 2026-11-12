@@ -249,3 +249,67 @@ double buffering.
 > Lesson: when a measurement disagrees with a prediction, fix the instrument
 > before believing the correction. Subtracting a term you "know" should not be
 > there is how a correct measurement gets discarded.
+
+
+---
+
+## 9. Edge loss, measured on RTL
+
+`edge` was the **largest unverified loss** after §8 closed the model loop: 6.7%
+of cycles at 20 arrays, supported only by tiling arithmetic. `make edge-check`
+measures it.
+
+`tb_edge.cpp` loops over ceil(M/S) × ceil(N/S) output tiles, runs a real
+reduction for each, and compares total cycles against the model.
+
+### Results
+
+| S | M | N | m_tiles×n_tiles | padding waste | cycles | predicted | control/tile |
+|---|---|---|---|---|---|---|---|
+| 8 | 16 | 16 | 2×2 | **0.0%** | 232 | 220 | 3.0 |
+| 8 | 20 | 20 | 3×3 | 30.6% | 522 | 495 | 3.0 |
+| 8 | 17 | 23 | 3×3 | 32.1% | 522 | 495 | 3.0 |
+| 16 | 40 | 32 | 3×2 | 16.7% | 492 | 474 | 3.0 |
+| 16 | 33 | 33 | 3×3 | 52.7% | 738 | 711 | 3.0 |
+
+**The per-tile control overhead is exactly 3.0 cycles in every configuration** —
+the `start` register, the `done` detect, and the `drain_done` detect. It scales
+with tile *count*, not tile size, which is what the model's per-tile accounting
+requires.
+
+### The load-overlap gap — and why it is not a discrepancy
+
+Measured and predicted cycles agree only after accounting for **how the bench
+loads**: it fills each tile's first k-block *before* starting that tile, because
+the array has nothing to do until data is present. A real scheduler prefetches
+during the previous tile, and `cycles.py` assumes that.
+
+| Schedule | Cycles (S=8, M=N=20) | Efficiency |
+|---|---|---|
+| serialized load (this bench) | 522 | 19.2% |
+| predicted, serialized | 495 | 20.2% |
+| **predicted, overlapped** | **351** | **28.5%** |
+
+So the gap is not model error — it is **the measured value of prefetch**: about
+**30% of total cycles** at these block sizes. That is a real scheduling
+requirement, now quantified rather than assumed.
+
+> This also corrects a mistake I made while building the check. My first version
+> *subtracted* the uncovered load from the measurement to make it match the
+> model. That is the same error recorded in §8 — adjusting the instrument to fit
+> the prediction. The honest move is to report both schedules and say which one
+> the bench implements.
+
+### What is now established vs still assumed
+
+| Loss | Share (video, 20 arrays) | Evidence |
+|---|---|---|
+| useful | 87.3% | RTL-confirmed |
+| **edge** | **6.7%** | **RTL-confirmed (this section)** |
+| pipeline | 4.0% | RTL-confirmed |
+| output_drain | 2.0% | RTL-confirmed |
+| k_tail / sram / dram | ~0% | model only |
+
+Every term above ~2% is now measured. The remaining unverified losses
+(`sram_stall`, `dram_stall`) are zero in the model *by construction* because the
+RTL has no memory hierarchy yet — they become measurable when a read path exists.

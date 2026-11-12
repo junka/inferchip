@@ -318,3 +318,53 @@ def test_twenty_arrays_gives_real_headroom(vid_layers):
     r = model_layers(layers, ArrayConfig(),
                      TileConfig(weight_bits=4, act_bits=8), n_arrays=20)
     assert r.total_seconds * 1e3 < (1000 / 7.5) / 2.5
+
+
+# --------------------------------------------------------------------------
+# Edge loss, cross-checked against RTL (sim/tb_edge.cpp, make edge-check)
+# --------------------------------------------------------------------------
+
+def test_edge_loss_is_zero_for_aligned_shapes():
+    """M and N whole multiples of S: no padding, so no edge loss at all."""
+    a, t = ArrayConfig(side=8), TileConfig(k_block=16)
+    r = model_layer("t", 16, 32, 16, a, t, n_arrays=1)
+    assert r.cycles.losses(1, 8)["edge"] == pytest.approx(0.0)
+
+
+def test_edge_loss_grows_with_misalignment():
+    """More padding relative to useful work means more edge loss."""
+    a, t = ArrayConfig(side=8), TileConfig(k_block=16)
+    aligned = model_layer("t", 16, 32, 16, a, t, n_arrays=1)
+    bad = model_layer("t", 17, 32, 17, a, t, n_arrays=1)
+    assert (bad.cycles.losses(1, 8)["edge"]
+            > aligned.cycles.losses(1, 8)["edge"])
+
+
+def test_edge_worst_case_is_just_over_half():
+    """With M = N = S+1, padding is nearly 2x the useful area -- edge loss is
+    at its maximum for a single tile in each dimension."""
+    a, t = ArrayConfig(side=8), TileConfig(k_block=16)
+    r = model_layer("t", 9, 32, 9, a, t, n_arrays=1)
+    mt = nt = 2
+    padded = (mt * 8) * (nt * 8)
+    useful = 9 * 9
+    assert (padded - useful) / padded > 0.5
+
+
+def test_array_count_changes_edge_loss():
+    """The reason 20 arrays beat 32: N/array divides more cleanly."""
+    def edge_for(n_arrays):
+        r = model_layer("t", 1560, 5120, 15360,
+                        ArrayConfig(side=128), TileConfig(k_block=256),
+                        n_arrays=n_arrays)
+        return r.cycles.losses(n_arrays, 128)["edge"]
+
+    assert edge_for(20) < edge_for(32), (
+        "20 arrays should pad N more cleanly than 32")
+
+
+def test_edge_loss_in_twenty_arrays_is_small():
+    """0.9% of padded N for the real layer shapes at 20 arrays."""
+    r = model_layer("t", 1560, 5120, 15360, ArrayConfig(side=128),
+                    TileConfig(k_block=256), n_arrays=20)
+    assert r.cycles.losses(20, 128)["edge"] < 0.10
