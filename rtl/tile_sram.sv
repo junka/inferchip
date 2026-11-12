@@ -39,7 +39,13 @@ module tile_sram #(
     parameter int K_BLOCK = 64,    // reduction depth per buffer
     parameter int N_KB    = 1,     // k-blocks in this reduction
     parameter int N_BUF   = 3,     // buffers; must satisfy 2*KB-S+1 >= KB for gapless
-    parameter int AW      = 8
+    parameter int AW      = 8,
+    // Memory bandwidth model. DEMAND_BYTES is what the array wants per step
+    // (S activation bytes + S weight bytes, scaled by precision); PORT_BYTES is
+    // what one clock can deliver. When demand exceeds the port, each array step
+    // spans more than one clock and the extra clocks are real stall.
+    parameter int DEMAND_BYTES = 0,   // 0 = unlimited (previous behaviour)
+    parameter int PORT_BYTES   = 64
 ) (
     input  wire                  clk,
     input  wire                  rst_n,
@@ -53,14 +59,23 @@ module tile_sram #(
 
     // ---- run control ------------------------------------------------------
     input  wire                  start,
-    output wire                  active,
+    output wire                  active,      // reduction in progress
+    // One array step may proceed this clock. Under a bandwidth limit this is
+    // low on stalled clocks, so the array must NOT shift on those -- shifting
+    // without new operands corrupts the systolic wavefront.
+    output wire                  step_en,
     output wire [1:0]            run_buf,     // buffer currently streaming
     output wire [7:0]            run_kb,      // k-block currently streaming
-    output reg  [15:0]           t_cycle,     // cycles since start
+    output reg  [15:0]           t_cycle,     // supplied steps since start
 
     // ---- skewed operands to the array ------------------------------------
     output wire signed [8*S-1:0] a_out_packed,
-    output wire signed [8*S-1:0] b_out_packed
+    output wire signed [8*S-1:0] b_out_packed,
+
+    // ---- bandwidth counters (for measurement, not for control) -----------
+    output wire [31:0]           sram_steps,
+    output wire [31:0]           sram_stalls,
+    output wire [3:0]            sram_ratio
 );
 
     localparam int DEPTH = S * K_BLOCK;
@@ -101,9 +116,42 @@ module tile_sram #(
         end
     endgenerate
 
+    // ---- memory bandwidth -------------------------------------------------
+    // A rate-limited port in front of the banks. With DEMAND_BYTES = 0 the port
+    // is bypassed and behaviour is exactly as before; otherwise each array step
+    // that cannot be supplied in one clock stalls, and `t_cycle` -- which drives
+    // the skew -- simply does not advance. This is what turns `sram_stall` from
+    // a term that is zero by construction into a measured quantity.
+    wire port_ready;
+    wire port_stalled;
+    wire [3:0] port_ratio;
+    wire step_wants = running;
+
+    generate
+        if (DEMAND_BYTES > 0) begin : G_BW_LIMIT
+            sram_port #(
+                .DEMAND_BYTES(DEMAND_BYTES),
+                .PORT_BYTES(PORT_BYTES)
+            ) u_port (
+                .clk(clk), .rst_n(rst_n),
+                .enable(step_wants), .ready(port_ready), .stalled(port_stalled),
+                .ratio(port_ratio),
+                .step_count(sram_steps), .stall_count(sram_stalls)
+            );
+        end else begin : G_NO_LIMIT
+            assign port_ready   = 1'b1;
+            assign port_stalled = 1'b0;
+            assign sram_steps   = 32'd0;
+            assign sram_stalls  = 32'd0;
+            assign port_ratio   = 4'd1;
+        end
+    endgenerate
+
     // ---- run counter ------------------------------------------------------
     // `running` must be a register: combinational active = en && ... closes a
     // loop with en = active and simulates as X (found in stage 2b).
+    // The counter advances only when the memory can supply the step, so a
+    // bandwidth shortfall shows up as real elapsed cycles.
     reg running;
 
     always @(posedge clk) begin
@@ -113,14 +161,16 @@ module tile_sram #(
         end else if (start) begin
             t_cycle <= 16'd0;
             running <= 1'b1;
-        end else if (running) begin
+        end else if (running && port_ready) begin
             if (t_cycle + 16'd1 >= TOTAL)
                 running <= 1'b0;
             t_cycle <= t_cycle + 16'd1;
         end
     end
 
-    assign active = running;
+    assign sram_ratio = port_ratio;
+    assign active  = running;
+    assign step_en = running && port_ready;
 
     wire [15:0] gk = t_cycle;              // global reduction index
     wire [7:0]  kb_now;

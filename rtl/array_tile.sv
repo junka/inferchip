@@ -33,6 +33,7 @@ module array_tile #(
 );
 
     wire                  en;
+    wire                  step_en;
     wire signed [8*S-1:0] a_pack, b_pack;
     wire [15:0]           t_cycle;
     wire [1:0]            run_buf;
@@ -48,6 +49,7 @@ module array_tile #(
         .ld_buf_sel  (ld_buf_sel),
         .start       (start),
         .active      (busy),
+        .step_en     (step_en),
         .run_buf     (run_buf),
         .run_kb      (run_kb),
         .t_cycle     (t_cycle),
@@ -67,7 +69,7 @@ module array_tile #(
         .acc_packed   (acc_packed)
     );
 
-    assign en = busy;
+    assign en = step_en;
 
     reg started_r;
     always @(posedge clk) begin

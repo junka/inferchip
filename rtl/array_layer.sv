@@ -60,6 +60,7 @@ module array_layer #(
 );
 
     wire                  en;
+    wire                  step_en;
     wire signed [8*S-1:0] a_pack, b_pack;
     wire [15:0]           t_cycle;
     wire [1:0]            run_buf;
@@ -75,6 +76,7 @@ module array_layer #(
         .ld_buf_sel  (ld_buf_sel),
         .start       (start),
         .active      (busy),
+        .step_en     (step_en),
         .run_buf     (run_buf),
         .run_kb      (run_kb),
         .t_cycle     (t_cycle),
@@ -99,7 +101,10 @@ module array_layer #(
         .acc_packed   (acc_packed)
     );
 
-    assign en = busy;
+    // `busy` says the reduction is in progress; `step_en` says this clock
+    // actually supplies a step. The array must use the latter, or a stalled
+    // memory would shift operands through the mesh without advancing.
+    assign en = step_en;
 
     // ---- drain ------------------------------------------------------------
     acc_drain #(.S(S), .W_ACC(W_ACC)) u_drain (
