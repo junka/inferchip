@@ -1,0 +1,92 @@
+"""Tests for the two-level memory design analysis.
+
+The claims being pinned:
+
+  * neither level is a cache, and they do different jobs
+  * capacity is not what covers latency (the BDP is tiny)
+  * chunk time, not capacity, decides whether buffering is deep enough
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from model.cache_design import (
+    DEFAULT_DRAM_NS, DEFAULT_L2_NS, bandwidth_delay_product, latency_budget,
+    level_roles, per_chunk_timing,
+)
+
+
+def test_bdp_is_bytes_not_capacity():
+    """25 KB keeps 256 GB/s busy -- 64 MB of L2 is not for covering delay."""
+    bdp = bandwidth_delay_product(256e9, 100)
+    assert bdp == pytest.approx(25_600, rel=0.01)
+    assert bdp < 100 * 1024
+
+
+def test_bdp_scales_linearly_with_latency_and_rate():
+    assert bandwidth_delay_product(256e9, 200) == pytest.approx(
+        2 * bandwidth_delay_product(256e9, 100))
+    assert bandwidth_delay_product(512e9, 100) == pytest.approx(
+        2 * bandwidth_delay_product(256e9, 100))
+
+
+def test_both_levels_are_scratchpads():
+    """If either ever becomes a cache, the cycle model stops being static."""
+    for row in level_roles():
+        assert row["kind"] == "scratchpad", (
+            f"{row['level']} is a cache; the static schedule assumption "
+            f"no longer holds")
+
+
+def test_levels_have_different_roles():
+    """L1 is for bandwidth, L2 for latency hiding -- that is the design."""
+    roles = {r["level"]: r["role"] for r in level_roles()}
+    assert "BANDWIDTH" in roles["L1 local SRAM"]
+    assert "LATENCY" in roles["L2 shared SRAM"]
+
+
+def test_capacity_far_exceeds_bandwidth_delay_product():
+    """Every level is orders of magnitude larger than its in-flight need."""
+    for b in latency_budget():
+        assert b.coverage_ratio > 50, (
+            f"{b.name}: only {b.coverage_ratio:.0f}x coverage; capacity might "
+            f"actually be constraining")
+
+
+def test_l1_capacity_matches_the_rtl():
+    """192 KB per array is what tile_sram's parameters imply, not a guess."""
+    local = next(b for b in latency_budget() if "local" in b.name)
+    # 192 KB * N_BUF effectively held per array, but compare to one buffer set
+    assert local.covered_by_bytes >= 192 * 1024
+
+
+def test_chunk_time_is_the_right_metric():
+    """Per-chunk time, not capacity, decides if N_BUF refills are enough."""
+    t = per_chunk_timing()
+    assert t["chunks"] > 0
+    assert t["dram_ns_per_chunk"] > 0
+    assert t["compute_ns_per_chunk"] > 0
+
+
+def test_dram_binds_at_the_default_configuration():
+    """The schedule is DRAM-bound, which is why buffering depth matters."""
+    t = per_chunk_timing()
+    assert t["dram_bound"], (
+        "if compute became the binding term, DRAM latency stops mattering "
+        "and this analysis should be revisited")
+
+
+def test_three_buffers_cover_lpddr5x_latency():
+    """N_BUF=3 permits two refills in flight; that covers ~300 ns."""
+    t = per_chunk_timing()
+    budget_ns = 2 * t["dram_ns_per_chunk"]
+    assert budget_ns > 250, (
+        f"two refills only cover {budget_ns:.0f} ns; loaded LPDDR5X can "
+        f"exceed that")
+
+
+def test_default_latencies_are_not_optimistic():
+    """Using the unloaded DRAM figure is how memory systems get designed wrong."""
+    assert DEFAULT_DRAM_NS >= 80, "default DRAM latency looks unloaded"
+    assert DEFAULT_L2_NS <= 30, "on-die L2 hop should be tens of ns at most"

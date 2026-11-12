@@ -1,0 +1,239 @@
+"""The two-level memory design: what each level is *for*, and its limits.
+
+The design has two on-die SRAM levels and neither is a cache. That distinction
+is the whole point of this module, because "two-level cache" and "two-level
+scratchpad" have completely different failure modes:
+
+  cache       hardware tags, associative lookup, replacement policy. A miss
+              stalls by an amount the compiler cannot see. You size it by hit
+              rate and you tune it by simulation.
+  scratchpad  software decides what is where and when it moves. No tags, no
+              lookup, no misses -- a wrong decision is a scheduling bug that
+              shows up as a stall, not a cache miss.
+
+Both levels here are scratchpads, and each does a *different* job:
+
+  L1  per-array local SRAM, 192 KB   -> BANDWIDTH. Feed S x S MACs every cycle.
+  L2  shared on-die SRAM, 64 MB      -> LATENCY HIDING. Run DRAM ahead.
+
+Conflating them is the easy mistake. Sizing L2 by "what the arrays need"
+misses that local SRAM already does that; sizing local SRAM by "what hides
+DRAM latency" builds 64 MB of the wrong thing.
+
+Run:  python3 -m model.cache_design
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Dict, List
+
+from .cycles import ArrayConfig, TileConfig, model_layer
+
+__all__ = [
+    "LatencyBudget",
+    "bandwidth_delay_product",
+    "per_chunk_timing",
+    "latency_budget",
+    "level_roles",
+    "DEFAULT_DRAM_NS",
+    "DEFAULT_L2_NS",
+]
+
+# Public LPDDR5X figures, loaded. The unloaded figure is ~45-60 ns; under a
+# random-access mix with refresh it is 100-150 ns. Using the optimistic number
+# is how memory systems get designed into a corner, so the default is the
+# loaded one and the sensitivity is reported.
+DEFAULT_DRAM_NS = 100.0
+# On-die L2 to a local buffer: short wires, no protocol. 10-20 ns is the range
+# for a banked on-die crossbar at this scale.
+DEFAULT_L2_NS = 15.0
+
+
+@dataclass
+class LatencyBudget:
+    name: str
+    latency_ns: float
+    rate_bytes_per_s: float
+    in_flight_bytes: float
+    covered_by_bytes: float
+    coverage_ratio: float
+
+    @property
+    def verdict(self) -> str:
+        if self.coverage_ratio >= 10:
+            return "ample"
+        if self.coverage_ratio >= 3:
+            return "adequate"
+        return "TIGHT"
+
+
+def bandwidth_delay_product(rate_bytes_per_s: float,
+                            latency_ns: float) -> float:
+    """Bytes that must be in flight to keep a link busy.
+
+    This is the number that decides how much buffer a hop needs -- *not* the
+    bandwidth and *not* the capacity. At 256 GB/s and 100 ns it is 25 KB, which
+    is why "we need 64 MB to cover DRAM latency" is the wrong sentence.
+    """
+    return rate_bytes_per_s * latency_ns * 1e-9
+
+
+def per_chunk_timing(m: int = 1560, k: int = 5120, n: int = 15360,
+                     n_arrays: int = 20, side: int = 128,
+                     k_block: int = 256, clock_ghz: float = 1.5) -> Dict:
+    """How long one DRAM chunk and one compute chunk take.
+
+    The ratio of these to DRAM latency is what decides whether double buffering
+    is enough. A chunk that takes 2x the DRAM latency is only just covered by
+    one refill in flight.
+    """
+    array = ArrayConfig(side=side, clock_ghz=clock_ghz)
+    tile = TileConfig(k_block=k_block)
+
+    # One buffer exposes the full DRAM time; two-overlap gives the floor.
+    one = model_layer("t", m, k, n, ArrayConfig(side=side, clock_ghz=clock_ghz,
+                                               buffer_stages=1),
+                      tile, n_arrays).cycles
+    many = model_layer("t", m, k, n, array, tile, n_arrays).cycles
+
+    dram_cycles = one.total_cycles - one.compute_cycles
+    chunks = many.m_tiles * many.n_tiles_per_array * many.k_blocks
+    ns_per_cycle = 1e9 / (clock_ghz * 1e9)
+
+    return {
+        "chunks": chunks,
+        "dram_cycles": dram_cycles,
+        "compute_cycles": many.compute_cycles,
+        "dram_ns_per_chunk": dram_cycles / chunks * ns_per_cycle,
+        "compute_ns_per_chunk": many.compute_cycles / chunks * ns_per_cycle,
+        "total_cycles": many.total_cycles,
+        "dram_bound": dram_cycles > many.compute_cycles,
+    }
+
+
+def latency_budget(dram_ns: float = DEFAULT_DRAM_NS,
+                   l2_ns: float = DEFAULT_L2_NS,
+                   dram_gbs: float = 256.0,
+                   l2_tb_s: float = 0.20,
+                   n_buf: int = 3,
+                   local_kb: float = 192.0,
+                   l2_mb: float = 64.0) -> List[LatencyBudget]:
+    """Bytes-in-flight requirement for each hop, against the buffer that covers it."""
+    rows = []
+    for name, lat, rate, covered in [
+        ("DRAM -> L2", dram_ns, dram_gbs * 1e9,
+         l2_mb * 1024 * 1024),
+        ("L2 -> local", l2_ns, l2_tb_s * 1e12,
+         local_kb * 1024 * n_buf),
+    ]:
+        bdp = bandwidth_delay_product(rate, lat)
+        rows.append(LatencyBudget(
+            name=name, latency_ns=lat, rate_bytes_per_s=rate,
+            in_flight_bytes=bdp, covered_by_bytes=covered,
+            coverage_ratio=covered / bdp if bdp else 0.0))
+    return rows
+
+
+def level_roles() -> List[Dict[str, object]]:
+    """One row per level: what it is, what it is for, what would break it."""
+    return [
+        {
+            "level": "L1 local SRAM",
+            "capacity": "192 KB per array (5.25 MB total)",
+            "role": "BANDWIDTH -- one operand byte pair per MAC column per cycle",
+            "kind": "scratchpad",
+            "hard_number": "512 B/cycle per array, 10-16 TB/s chip-wide",
+            "fails_when": "the port is narrower than the array's demand, or the "
+                          "macro shape (768 x 2 Kbit banks) cannot be built",
+            "hardware": "rtl/tile_sram.sv + rtl/sram_port.sv (verified)",
+        },
+        {
+            "level": "L2 shared SRAM",
+            "capacity": "64 MB (18 mm2, 5.5% of die)",
+            "role": "LATENCY HIDING -- keep DRAM running ahead of the arrays",
+            "kind": "scratchpad",
+            "hard_number": "0.17-0.20 TB/s of read demand (model/cycles.py)",
+            "fails_when": "the scheduler cannot predict what to prefetch; "
+                          "capacity is not the issue, ordering is",
+            "hardware": "NOT BUILT -- model/l2.py only",
+        },
+    ]
+
+
+def main() -> int:
+    print("=" * 76)
+    print("Two-level memory design: roles, latency, and what is missing")
+    print("=" * 76)
+
+    print("\n-- 1. neither level is a cache --")
+    for r in level_roles():
+        print(f"\n  {r['level']}  ({r['capacity']})")
+        print(f"    kind        {r['kind']}")
+        print(f"    role        {r['role']}")
+        print(f"    hard number {r['hard_number']}")
+        print(f"    fails when  {r['fails_when']}")
+        print(f"    hardware    {r['hardware']}")
+    print("\n  A cache would have tags, associativity, and a replacement policy,")
+    print("  and its misses would stall by an unpredictable amount. Neither")
+    print("  level has any of that. Every transfer is a scheduled copy.")
+    print("  This is a deliberate choice -- it is what makes the cycle model")
+    print("  statically analysable -- and it moves the difficulty from the")
+    print("  hardware into the scheduler.")
+
+    print("\n-- 2. bandwidth-delay product: how much buffer a hop actually needs --")
+    print(f"\n  {'hop':<14} {'latency':>9} {'rate':>10} {'in flight':>11} "
+          f"{'have':>10} {'ratio':>8}")
+    for b in latency_budget():
+        print(f"  {b.name:<14} {b.latency_ns:>7.0f} ns "
+              f"{b.rate_bytes_per_s / 1e9:>7.0f} GB/s "
+              f"{b.in_flight_bytes / 1024:>8.0f} KB "
+              f"{b.covered_by_bytes / 1024:>7.0f} KB "
+              f"{b.coverage_ratio:>7.0f}x")
+    print("\n  Both ratios are enormous, which is the useful negative result:")
+    print("  capacity is not what covers latency. 25 KB in flight keeps")
+    print("  256 GB/s busy; the 64 MB L2 is there for *reuse and prefetch")
+    print("  distance*, not for the delay itself.")
+
+    print("\n-- 3. the real risk: chunk time vs latency --")
+    t = per_chunk_timing()
+    print(f"\n  schedule        {t['chunks']} chunks")
+    print(f"  DRAM per chunk  {t['dram_ns_per_chunk']:.0f} ns")
+    print(f"  compute/chunk   {t['compute_ns_per_chunk']:.0f} ns")
+    print(f"  bound by        {'DRAM' if t['dram_bound'] else 'compute'}")
+    print(f"\n  Buffers in flight (N_BUF=3 -> 2 refills): the latency budget is")
+    print(f"  {2 * t['dram_ns_per_chunk']:.0f} ns, so any DRAM latency under that")
+    print(f"  is fully hidden. Sensitivity:")
+    print(f"\n  {'DRAM latency':>13} {'vs chunk':>10} {'refills needed':>15}  verdict")
+    for lat in (60, 100, 150, 200, 300, 400, 500):
+        ratio = t["dram_ns_per_chunk"] / lat
+        # How many chunks must be in flight to keep the pipe full: ceil(lat/chunk).
+        # tile_sram's N_BUF=3 permits 2.
+        need = max(1, -(-int(lat) // int(round(t["dram_ns_per_chunk"]))))
+        if need <= 1:
+            v = "one refill covers it"
+        elif need <= 2:
+            v = "fine at N_BUF=3"
+        else:
+            v = f"EXPOSED -- N_BUF would need to be {need + 1}"
+        print(f"  {lat:>10} ns {ratio:>9.1f}x {need:>15}  {v}")
+
+    print("\n-- 4. what is missing --")
+    print("\n  Latency is not in the model at all:")
+    print("    grep -E 'sram_latency|l2_latency|mem_latency' model/  -> no matches")
+    print("  Both levels have capacity and bandwidth; neither has a delay, a")
+    print("  bank-conflict rate, or a prefetch depth. That is coherent only")
+    print("  while the schedule is fully static, and it means the model cannot")
+    print("  currently answer 'is the prefetch far enough ahead?'")
+    print("\n  The L2 level has no RTL. tile_sram simulates; L2 is arithmetic.")
+    print("  Before this design has a memory system rather than a memory")
+    print("  budget, L2 needs: a bank/buffer structure, a prefetch engine, and")
+    print("  an arbitration policy between 20-28 arrays.")
+    print("\n  The scheduler is the load-bearing component, not the SRAM. With")
+    print("  no tags, an unpredictable access pattern is not a miss -- it is a")
+    print("  stall with no hardware mechanism to recover from it.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
