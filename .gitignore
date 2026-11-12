@@ -8,6 +8,7 @@ __pycache__/
 sim/build/
 sim/obj_s*/
 sim/obj_cyc_*/
+sim/obj_edge_*/
 sim/synth/
 sim/results.xml
 
