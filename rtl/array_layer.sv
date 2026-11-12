@@ -29,7 +29,12 @@ module array_layer #(
     parameter int K_BLOCK = 64,
     parameter int N_KB    = 4,
     parameter int W_ACC   = 32,
-    parameter int AW      = 8
+    parameter int AW      = 8,
+    // Memory bandwidth model, passed through to tile_sram. Top levels that care
+    // about frequency must be able to set these; leaving them unexposed made
+    // the block un-configurable from above.
+    parameter int DEMAND_BYTES = 0,
+    parameter int PORT_BYTES   = 64
 ) (
     input  wire                        clk,
     input  wire                        rst_n,
@@ -66,7 +71,8 @@ module array_layer #(
     wire [1:0]            run_buf;
     wire [7:0]            run_kb;
 
-    tile_sram #(.S(S), .K_BLOCK(K_BLOCK), .N_KB(N_KB), .N_BUF(3), .AW(AW)) u_feed (
+    tile_sram #(.S(S), .K_BLOCK(K_BLOCK), .N_KB(N_KB), .N_BUF(3), .AW(AW),
+                .DEMAND_BYTES(DEMAND_BYTES), .PORT_BYTES(PORT_BYTES)) u_feed (
         .clk         (clk),
         .rst_n       (rst_n),
         .ld_en       (ld_en),

@@ -154,17 +154,51 @@ module tile_sram #(
     // bandwidth shortfall shows up as real elapsed cycles.
     reg running;
 
+    // ---- addressing counters ---------------------------------------------
+    // These used to be computed from t_cycle as `gk / K_BLOCK` and
+    // `(gk / K_BLOCK) % N_BUF`. With N_BUF = 3 the modulo is a *variable
+    // divisor*, so Yosys emits a real divider: measured at 124 levels of logic,
+    // against 40 for the whole PE. That divider -- not the array -- is the
+    // longest path in the design, and at 1.5 GHz it does not close.
+    //
+    // The values it produced are just counters. A KW-bit in-block address, an
+    // 8-bit k-block index and a 2-bit buffer index advance in lockstep with
+    // t_cycle, which is exact because gk increases by one per supplied step and
+    // none is ever skipped.
+    reg [7:0]    kb_idx;
+    reg [1:0]    buf_idx;
+    reg [KW-1:0] addr_idx;
+
+    localparam [1:0]       NB      = N_BUF;
+    localparam [KW-1:0]    KB_LAST = K_BLOCK - 1;
+
+    assign run_kb  = kb_idx;
+    assign run_buf = buf_idx;
+
     always @(posedge clk) begin
         if (!rst_n) begin
-            t_cycle <= 16'd0;
-            running <= 1'b0;
+            t_cycle  <= 16'd0;
+            running  <= 1'b0;
+            kb_idx   <= 8'd0;
+            buf_idx  <= 2'd0;
+            addr_idx <= {KW{1'b0}};
         end else if (start) begin
-            t_cycle <= 16'd0;
-            running <= 1'b1;
+            t_cycle  <= 16'd0;
+            running  <= 1'b1;
+            kb_idx   <= 8'd0;
+            buf_idx  <= 2'd0;
+            addr_idx <= {KW{1'b0}};
         end else if (running && port_ready) begin
             if (t_cycle + 16'd1 >= TOTAL)
                 running <= 1'b0;
             t_cycle <= t_cycle + 16'd1;
+            if (addr_idx == KB_LAST) begin
+                addr_idx <= {KW{1'b0}};
+                kb_idx   <= kb_idx + 8'd1;
+                buf_idx  <= (buf_idx == NB - 2'd1) ? 2'd0 : buf_idx + 2'd1;
+            end else begin
+                addr_idx <= addr_idx + 1'b1;
+            end
         end
     end
 
@@ -173,22 +207,18 @@ module tile_sram #(
     assign step_en = running && port_ready;
 
     wire [15:0] gk = t_cycle;              // global reduction index
-    wire [7:0]  kb_now;
-    assign run_kb  = gk / K_BLOCK;
-    assign run_buf = (gk / K_BLOCK) % N_BUF;
 
     // ---- skewed reads -----------------------------------------------------
-    // Buffer selection uses a small 3-entry lookup rather than division inside
-    // the generate body (Icarus 12 rejects division/modulo there). Only three
-    // k-block offsets matter for bank i: the current one and the two before it.
+    // Buffer selection is a two-entry lookup: only the current k-block and the
+    // one before it can be read, because the skew j < S and the buffers are
+    // K_BLOCK deep (an assumption the parameters must respect; see the note at
+    // the end of the module). This also removes the division Icarus rejected
+    // inside generate bodies, which turned out to be the right answer anyway.
     genvar j;
-    wire [7:0] kb_cur = gk / K_BLOCK;
-    wire [1:0] buf_cur = kb_cur % N_BUF;
-    wire [1:0] buf_prv = (buf_cur == 2'd0) ? 2'd2 : buf_cur - 2'd1;
+    wire [1:0] buf_prv = (buf_idx == 2'd0) ? NB - 2'd1 : buf_idx - 2'd1;
 
     generate
         for (j = 0; j < S; j = j + 1) begin : G_READ
-            wire [15:0]  gi;
             wire         neg;
             wire         same_kb;
             wire [1:0]   bidx;
@@ -200,13 +230,14 @@ module tile_sram #(
             // the last one (gi >= N_KB*K_BLOCK). Both must emit zero, not read
             // an unloaded buffer.
             assign neg     = (gk < j) || ((gk - j) >= N_KB * K_BLOCK);
-            assign gi      = (gk < j) ? 16'd0 : (gk - j);
-            // gk and gi differ by j < S <= K_BLOCK, so gi is either in the same
-            // k-block as gk (when the low bits of gk did not wrap) or the one
-            // before. Compare k-block indices, not gi against j.
-            assign same_kb = (gi[KW-1:0] <= gk[KW-1:0]);
-            assign bidx    = same_kb ? buf_cur : buf_prv;
-            assign addr    = gi[KW-1:0];
+            // gi = gk - j sits in the previous k-block exactly when the skew j
+            // crosses the current in-block address. No divider needed: it is a
+            // comparison against a constant.
+            assign same_kb = (addr_idx >= j);
+            assign bidx    = same_kb ? buf_idx : buf_prv;
+            // (addr_idx - j) mod K_BLOCK falls out of KW-bit arithmetic, so
+            // this one expression covers both cases -- no conditional add.
+            assign addr    = addr_idx - j;
 
             assign a_val = (bidx == 2'd0) ? a_m0[j * K_BLOCK + addr] :
                            (bidx == 2'd1) ? a_m1[j * K_BLOCK + addr] :
