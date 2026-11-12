@@ -24,7 +24,7 @@ os.environ["PATH"] = f"{IVERILOG_ROOT}/bin:" + os.environ.get("PATH", "")
 os.environ["IVL_ROOT"] = "/home/gwm/tools/iverilog-deb/usr/lib/x86_64-linux-gnu/ivl"
 sys.path.insert(0, str(USER_SITE))
 
-from cocotb_tools.runner import get_runner  # noqa: E402
+from cocotb_tools.runner import get_results, get_runner  # noqa: E402
 
 
 def main() -> int:
@@ -33,18 +33,25 @@ def main() -> int:
 
     sources = [str(ROOT / "rtl/mac_pe.sv"), str(ROOT / "rtl/sys_array.sv"),
                str(ROOT / "rtl/tile_sram.sv"), str(ROOT / "rtl/array_tile.sv"),
-               str(ROOT / "rtl/array_layer.sv"), str(ROOT / "rtl/acc_drain.sv")]
+               str(ROOT / "rtl/array_layer.sv"), str(ROOT / "rtl/acc_drain.sv"),
+               str(ROOT / "rtl/sram_port.sv")]
     top = os.environ.get("TOP", "sys_array")
     kblock = int(os.environ.get("K_BLOCK", "16"))
     build_dir = ROOT / "sim" / "build" / f"{top}_s{side}"
     build_dir.mkdir(parents=True, exist_ok=True)
 
     runner = get_runner(sim)
-    params = {"S": side, "W_ACC": 32}
-    if top in ("array_tile", "array_layer"):
+    params = {"S": side}
+    if top != "tile_sram":
+        params["W_ACC"] = 32
+    if top in ("array_tile", "array_layer", "tile_sram"):
         params["K_BLOCK"] = kblock
     if top == "array_layer":
         params["N_KB"] = int(os.environ.get("N_KB", "3"))
+    if top == "tile_sram":
+        params["N_KB"] = int(os.environ.get("N_KB", "1"))
+        params["DEMAND_BYTES"] = int(os.environ.get("DEMAND_BYTES", "0"))
+        params["PORT_BYTES"] = int(os.environ.get("PORT_BYTES", "64"))
     runner.build(
         sources=sources,
         hdl_toplevel=top,
@@ -57,9 +64,14 @@ def main() -> int:
     )
     module = os.environ.get("TEST_MODULE",
                             {"array_tile": "test_array_tile",
-                             "array_layer": "test_array_layer"}.get(
+                             "array_layer": "test_array_layer",
+                             "tile_sram": "test_sram_port"}.get(
                                  top, "test_sys_array"))
-    runner.test(
+    # cocotb only turns failures into a non-zero exit under pytest; here the
+    # runner returns normally even when a testcase failed, so a bare
+    # `return 0` would report success for a failing simulation. Every caller
+    # (the Makefile included) needs the real status.
+    xml = runner.test(
         hdl_toplevel=top,
         test_module=module,
         build_dir=str(build_dir),
@@ -67,8 +79,18 @@ def main() -> int:
         parameters=params,
         extra_env={"ARRAY_S": str(side), "K_BLOCK": str(kblock),
                    "N_KB": os.environ.get("N_KB", "3"),
+                   "DEMAND_BYTES": os.environ.get("DEMAND_BYTES", "0"),
+                   "PORT_BYTES": os.environ.get("PORT_BYTES", "64"),
                    "PYTHONPATH": f"{USER_SITE}:{ROOT / 'sim'}:{ROOT}"},
     )
+    try:
+        _tests, failed = get_results(xml)
+    except RuntimeError as exc:
+        print(exc.args[0], file=sys.stderr)
+        return 1
+    if failed:
+        print(f"{failed} testcase(s) failed", file=sys.stderr)
+        return 1
     return 0
 
 
