@@ -1,7 +1,7 @@
 PY ?= python3
 PYTEST ?= $(PY) -m pytest
 
-.PHONY: help budget area power cycles cycles-check edge-check sram-check timing synth synth-sky130 sim sim-tile sim-layer sim-vl sim-vl-128 sim-all json test lint clean
+.PHONY: help budget area power cycles cycles-check edge-check sram-check timing sram-audit synth synth-sky130 sim sim-tile sim-layer sim-vl sim-vl-128 sim-all json test lint clean
 
 help:
 	@echo "infchip — stage 0 (model + spec)"
@@ -14,6 +14,7 @@ help:
 	@echo "  make edge-check  measure tiling (edge) loss on RTL"
 	@echo "  make sram-check  measure SRAM bandwidth stalls on RTL"
 	@echo "  make timing   critical-path depth and the clock it implies"
+	@echo "  make sram-audit  SRAM capacity / area / bandwidth / shape"
 	@echo "  make synth    Yosys synthesis: cell counts, MAC-area check"
 	@echo "  make synth-sky130  same, with real Sky130 cell areas"
 	@echo "  make sim      systolic-array RTL testbench (S=8)"
@@ -70,6 +71,11 @@ sram-check:
 # f_ghz = 1.5 assumption gets checked -- simulation cannot see nanoseconds.
 timing:
 	$(PY) sim/run_timing.py
+
+# Is SRAM really "cheap, 5% of die"? Capacity, area, bandwidth and the macro
+# shape skew-by-address forces. Bandwidth and shape are the real constraints.
+sram-audit:
+	$(PY) -m model.sram_audit
 
 # Yosys synthesis: generic cell/transistor counts for a PE and small arrays.
 # Gives an independent estimate of area_power.mac_um2 (the largest cost term).
