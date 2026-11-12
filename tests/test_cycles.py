@@ -368,3 +368,49 @@ def test_edge_loss_in_twenty_arrays_is_small():
     r = model_layer("t", 1560, 5120, 15360, ArrayConfig(side=128),
                     TileConfig(k_block=256), n_arrays=20)
     assert r.cycles.losses(20, 128)["edge"] < 0.10
+
+
+# --------------------------------------------------------------------------
+# SRAM bandwidth: a continuous rate, matching rtl/sram_port.sv
+# --------------------------------------------------------------------------
+
+def test_sram_ratio_is_one_when_port_is_wide_enough():
+    """Port >= demand: no stall, matching the DEMAND<=PORT RTL configurations.
+
+    DEMAND = array.side * (act_bytes + weight_bytes), i.e. the array's own
+    consumption -- 128 * 2 = 256 B/cycle for the default INT8 config.
+    """
+    a = ArrayConfig(sram_bytes_per_cycle=256)
+    t = TileConfig(weight_bits=8, act_bits=8)
+    r = model_layer("t", 8, 32, 8, a, t, n_arrays=1)
+    assert r.cycles.sram_stall_cycles == 0
+
+
+def test_sram_stall_uses_the_fractional_ratio():
+    """Demand 256, port 170: a step costs 1.506 clocks on average, not 2.
+
+    The port delivers PORT_BYTES every clock without interruption, so credit
+    carries across steps. `make sram-check` measures exactly this: at 96/64
+    (ratio 1.5) 31 steps take 46 clocks, and a ceil() model would predict 62.
+    """
+    a = ArrayConfig(sram_bytes_per_cycle=170)
+    t = TileConfig(weight_bits=8, act_bits=8)
+    r = model_layer("t", 8, 32, 8, a, t, n_arrays=1)
+    padded = (r.cycles.compute_cycles
+              - r.cycles.pipeline_stall_cycles
+              - r.cycles.output_drain_cycles
+              - r.cycles.sram_stall_cycles)
+    expected = padded * (256 / 170 - 1.0)
+    assert r.cycles.sram_stall_cycles == pytest.approx(expected, rel=1e-6)
+
+
+def test_narrow_port_never_underestimates_stall():
+    """A port just barely too narrow must still cost *something*."""
+    wide = model_layer("t", 8, 32, 8, ArrayConfig(sram_bytes_per_cycle=256),
+                       TileConfig(weight_bits=8, act_bits=8), 1)
+    just_narrow = model_layer("t", 8, 32, 8,
+                              ArrayConfig(sram_bytes_per_cycle=255),
+                              TileConfig(weight_bits=8, act_bits=8), 1)
+    assert wide.cycles.sram_stall_cycles == 0
+    assert just_narrow.cycles.sram_stall_cycles > 0, (
+        "256/255 is a real (if tiny) shortfall; it must not round down to zero")

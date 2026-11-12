@@ -265,6 +265,15 @@ def model_layer(name: str, m: int, k: int, n: int,
 
     # ---- local SRAM feed -------------------------------------------------
     bytes_per_cycle = s * (tile.a_bpv + tile.b_bpv)
+    # A credit-limited port delivers PORT_BYTES every clock continuously, so a
+    # *stream* of steps settles at the fractional rate DEMAND/PORT even when that
+    # is not an integer: at 96/64 the hardware runs 31 steps in 46 clocks.
+    # The ceil() form is wrong and was briefly adopted: it came from a port with
+    # an unterminated refill that banked a free burst while idle, which made
+    # ratio-3 look exact. Only the *first* step is quantised (it must wait for a
+    # full burst); amortised over a reduction of hundreds of steps that start-up
+    # cost is below the model's resolution, so the continuous ratio is the
+    # honest term.
     sram_ratio = max(1.0, bytes_per_cycle / max(array.sram_bytes_per_cycle, 1e-9))
     sram_stall = compute_cycles * (sram_ratio - 1.0)
     compute_cycles += sram_stall

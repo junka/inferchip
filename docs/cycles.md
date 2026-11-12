@@ -310,6 +310,93 @@ requirement, now quantified rather than assumed.
 | output_drain | 2.0% | RTL-confirmed |
 | k_tail / sram / dram | ~0% | model only |
 
-Every term above ~2% is now measured. The remaining unverified losses
-(`sram_stall`, `dram_stall`) are zero in the model *by construction* because the
-RTL has no memory hierarchy yet — they become measurable when a read path exists.
+Every term above ~2% is now measured. The remaining losses (`sram_stall`,
+`dram_stall`) were zero in the model *by construction*, because the RTL had no
+memory hierarchy — §10 gives SRAM a bandwidth and makes one of them real.
+
+## 10. SRAM bandwidth: making `sram_stall` measurable
+
+`tile_sram` reads all `2S` banks combinationally every cycle, which quietly
+assumes a memory with `2S` read ports. Real banks have one each, so the array's
+demand (`S` activation bytes + `S` weight bytes per step) has to be checked
+against what the banks can deliver. Without that check `sram_stall` is zero
+because nothing models it, not because memory is free.
+
+`rtl/sram_port.sv` is a credit-based rate limiter in front of the banks. It
+refills `PORT_BYTES` per clock up to `DEMAND_BYTES`; a step consumes
+`DEMAND_BYTES`. `tile_sram` starts a step only when the port says ready, and
+`t_cycle` — which drives the systolic skew — does not advance on a stalled
+clock. Delaying the skew is the whole point: shifting the array without new
+operands corrupts the wavefront, so a bandwidth shortfall has to show up as
+elapsed time, which is exactly the quantity the model charges.
+
+### The rate is fractional, and getting that wrong cost two bugs
+
+A stream settles at **`DEMAND/PORT` clocks per step on average**, not
+`ceil(DEMAND/PORT)`. Credit carries across steps: at 96/64 two steps take three
+clocks. `make sram-check` measures 31 steps in 46 clocks.
+
+I got this wrong in both the model and the RTL at once. The first port refilled
+credit unconditionally, including while idle, so the loader phase banked a
+whole burst and the first step of every reduction was free. That made
+`DEMAND=256, PORT=64` measure 120 clocks instead of 124, and — worse — it made
+the integral ratios look exact, which I read as confirmation that `ceil` was
+right. I changed `model/cycles.py` to `ceil` on the strength of it. The
+non-integral configuration in the sweep (96/64) is what exposed the error: the
+hardware ran 46 clocks where a `ceil` model predicts 62.
+
+Both are now fixed: credit is cleared whenever `enable` is low (an idle feeder's
+banks belong to the loader), the refill of the current clock counts toward the
+current step (so `DEMAND <= PORT` is stall-free from the first clock), and the
+model charges the continuous ratio. The `ceil` change is reverted.
+
+The general lesson is §8's, again in a new costume: a measurement that agreed
+with a prediction was taken as proof, when it was two errors cancelling.
+Only a configuration that the prediction got *wrong* could show it.
+
+### Measured sweep
+
+`make sram-check` — six configurations, all passing:
+
+| DEMAND | PORT | rate | behaviour |
+|---|---|---|---|
+| 0 | 64 | 1.00 | unlimited: reproduces every earlier measurement exactly |
+| 64 | 64 | 1.00 | no stall |
+| 192 | 64 | 3.00 | 3 clocks/step |
+| 96 | 64 | 1.50 | 1.5 clocks/step — the non-integral case |
+| 192 | 192 | 1.00 | no stall, wider |
+| 256 | 64 | 4.00 | 4 clocks/step |
+
+The `DEMAND = 0` row is not a formality: it is the configuration all stage-2
+results were measured under, so if its timing drifts those results are void.
+
+### A harness bug this exposed
+
+`sim/run_sim.py` returned exit code 0 unconditionally. cocotb only converts a
+testcase failure into a non-zero exit under pytest; the runner called this way
+returns normally and hands back a results path. So **every** `make sim*` target
+was reporting success regardless of the simulation — including the first
+`sram-check` sweep, which printed PASS next to a configuration that had just
+failed. It now parses the results file. A deliberately-failing testcase was
+added and removed to confirm it exits 1.
+
+### What is now established vs still assumed
+
+| Loss | Share (video, 20 arrays) | Evidence |
+|---|---|---|
+| useful | 87.3% | RTL-confirmed |
+| edge | 6.7% | RTL-confirmed |
+| pipeline | 4.0% | RTL-confirmed |
+| output_drain | 2.0% | RTL-confirmed |
+| **sram_stall** | shape-dependent | **RTL-confirmed as a mechanism (this section)** |
+| dram_stall | — | model only |
+
+`sram_stall` now exists in hardware and its rate is verified, but it is still
+sized by an *assumption*: `ArrayConfig.sram_bytes_per_cycle` is a chosen
+parameter, not a memory-compiler result. What §10 settles is that the model
+charges the right rate for whatever port width is chosen — not that the chosen
+width is achievable. That needs a real SRAM compiler, which this project does
+not have yet.
+
+`dram_stall` remains unmodelled for a simpler reason: nothing in the RTL talks
+to DRAM.
