@@ -23,6 +23,7 @@ fast, and it usually dominates.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 from typing import Dict, List
 
 __all__ = [
@@ -110,6 +111,7 @@ class ChipConfig:
     node: TechNode = N5
     peak_tops: float = 1372.0        # dense INT8-equivalent (28 arrays x 49)
     bw_gbs: float = 256.0            # DRAM bandwidth, GB/s
+    dram_gb: float = 128.0           # device DRAM capacity, GB
     sram_mb: float = 64.0            # L2 SRAM
     util_sustained: float = 0.30     # realistic long-run array utilisation
     util_peak: float = 0.95          # best-case burst
@@ -141,6 +143,25 @@ class ChipConfig:
         """How many 128x128 arrays the TOPS target implies at this node."""
         tops_per_array = 128 * 128 * self.node.f_ghz * 1e9 * 2 / 1e12
         return self.peak_tops / tops_per_array
+
+    @property
+    def dram_channels_needed(self) -> int:
+        """LPDDR5X channels implied by capacity OR bandwidth, whichever is larger.
+
+        Both constraints are real and they are independent: capacity needs
+        ``ceil(dram_gb / 32)`` channels because a JEDEC 64-bit channel holds at
+        most 32 GB, and bandwidth needs ``ceil(bw / 68.27)`` because that is
+        what a channel delivers. The part builds the larger of the two.
+
+        At the current design point they coincide at 4, which is why 128 GB
+        costs no extra pins -- a coincidence worth keeping visible, since it is
+        the reason the capacity decision was free.
+        """
+        per_channel_gb = 32.0                       # LPDDR5X JEDEC cap
+        per_channel_gbs = 68.27                     # x64 @ 8533 MT/s
+        by_capacity = math.ceil(self.dram_gb / per_channel_gb)
+        by_bandwidth = math.ceil(self.bw_gbs / per_channel_gbs)
+        return max(by_capacity, by_bandwidth)
 
     def mac_energy_breakdown(self) -> Dict[str, float]:
         """Energy per TOPS in W/TOPS (= pJ per 2-op) at sustained utilisation."""

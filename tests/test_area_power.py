@@ -163,6 +163,48 @@ def test_dram_power_is_a_real_fraction_of_budget():
 
 
 # --------------------------------------------------------------------------
+# DRAM capacity and channel count
+# --------------------------------------------------------------------------
+
+def test_default_device_capacity_holds_both_models():
+    """128 GB was chosen to fit LLM + DiT (27.3 GB at 4 bit) with room to spare."""
+    from model.workload import build_dit, build_moe_llm
+    cfg = ChipConfig()
+    need = (build_moe_llm().total_params()
+            + build_dit().total_params()) * 0.5 / 1e9
+    assert need < cfg.dram_gb
+    assert cfg.dram_gb == 128.0
+
+
+def test_channels_agree_with_the_phy_width():
+    """Two independent derivations of the channel count must match.
+
+    `dram_channels_needed` works from capacity and bandwidth separately;
+    `lpddr_phy_width` works from bandwidth alone. At the design point they
+    coincide -- which is exactly why 128 GB cost no extra pins, and it would
+    be easy to lose that fact if only one of them existed.
+    """
+    cfg = ChipConfig()
+    assert cfg.dram_channels_needed == cfg.lpddr_phy_width // 64
+
+
+def test_capacity_forces_channels_past_32gb_per_channel():
+    """Above 128 GB the channel count must rise for capacity, not bandwidth."""
+    cfg = ChipConfig(dram_gb=256.0)
+    assert cfg.dram_channels_needed == 8
+
+
+def test_channel_count_is_the_max_of_both_constraints():
+    """A narrow-bandwidth part with big capacity is still capacity-bound."""
+    cfg = ChipConfig(bw_gbs=64.0, dram_gb=128.0)
+    assert cfg.dram_channels_needed == 4, (
+        "64 GB/s alone needs one channel; 128 GB needs four")
+    wide = ChipConfig(bw_gbs=256.0, dram_gb=32.0)
+    assert wide.dram_channels_needed == 4, (
+        "32 GB fits one channel; 256 GB/s needs four -- bandwidth-bound")
+
+
+# --------------------------------------------------------------------------
 # Yield and cost
 # --------------------------------------------------------------------------
 

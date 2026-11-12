@@ -180,10 +180,16 @@ Pick two; the third is determined.
 **Consequence:** the chip is a *DRAM-streaming* engine. SRAM is a working-set
 buffer, not a model store. Every architectural decision follows from this.
 
-DRAM choice: **LPDDR5X** (or LPDDR6 if the schedule allows). 24 GB at ~1 TB/s
-is achievable on a wide (256–512-bit) LPDDR5X interface with an interposer-free
-package, which is a fraction of HBM's cost. This is the single biggest cost
-lever and the reason a "no-IP-buy" project can be economically sane.
+DRAM choice: **LPDDR5X**. **128 GB at 256 GB/s** on a 256-bit interface
+(4 channels), interposer-free — a fraction of HBM's cost. The interface was
+sized for bandwidth, and 128 GB is exactly the capacity those 4 channels hold,
+so the capacity decision added no pins. This is the single biggest cost lever
+and the reason a "no-IP-buy" project can be economically sane.
+
+> An earlier revision said "24 GB at ~1 TB/s". Both numbers were wrong: 24 GB
+> did not hold the LLM plus DiT (27.3 GB at 4 bit), and ~1 TB/s implied a
+> 1024-bit interface that the 256 GB/s target does not need. See
+> `docs/capacity-plan.md` and D8.
 
 ---
 
@@ -690,7 +696,7 @@ Track decisions here with dates. Unresolved items are ranked by cost.
 | D5 | Single-die vs 2.5D (compute + DRAM) | open | package cost |
 | D6 | FP4 block scale: MX E8M0 vs NVFP4 FP8 | open | accuracy study |
 | D7 | Which open RISC-V core | open | software team |
-| D8 | **Device DRAM 24 GB is short** — LLM 19.1 + DiT 8.2 = 27.3 GB at 4 bit. Options: 32 GB, swap models, or stream DiT | **open, blocks the DRAM part** | package, cost, product behaviour |
+| D8 | ~~Device DRAM 24 GB is short~~ — **RESOLVED 2026-11-12: 128 GB.** Largest capacity the existing 4-channel/256-bit interface holds, so no new pins. See `docs/capacity-plan.md` | **closed** | — |
 | D9 | Host link: PCIe Gen5 x8 vs x16/Gen6. Faster links only shorten a once-per-boot load; see `docs/chain.md` §5 | open, low urgency | host interface, IP licence |
 
 ---

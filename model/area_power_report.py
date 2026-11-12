@@ -82,6 +82,9 @@ def main(argv=None) -> int:
         print(f"defect density           : {node.defects_per_cm2:.2f} /cm^2")
         print(f"target                   : {cfg.peak_tops:.0f} TOPS INT8, "
               f"{cfg.bw_gbs:.0f} GB/s, {cfg.sram_mb:.0f} MB SRAM")
+        print(f"device DRAM              : {cfg.dram_gb:.0f} GB, "
+              f"{cfg.dram_channels_needed} LPDDR5X channels "
+              f"({cfg.lpddr_phy_width}-bit)")
 
         _hr("1. Area breakdown")
         a = area_estimate(cfg)
