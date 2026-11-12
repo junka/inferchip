@@ -371,6 +371,64 @@ def test_edge_loss_in_twenty_arrays_is_small():
 
 
 # --------------------------------------------------------------------------
+# Load/compute overlap: the buffer-depth model
+# --------------------------------------------------------------------------
+
+def test_total_never_beats_dram_transfer_time():
+    """A layer cannot finish before its bytes arrive, at any buffer depth.
+
+    This was a real bug. The old form computed
+        overlap = compute * (stages - 1)
+    and subtracted it from DRAM time, so at stages=3 a layer "finished" in
+    429k cycles while DRAM still needed 461k to deliver its operands. Buffering
+    hides latency; it does not manufacture bandwidth.
+    """
+    args = ("t", 1560, 5120, 15360)
+    base = model_layer(*args, ArrayConfig(side=128, buffer_stages=1),
+                       TileConfig(k_block=256), n_arrays=20).cycles
+    dram_only = base.total_cycles - base.compute_cycles
+    for stages in (1, 2, 3, 4, 8):
+        c = model_layer(*args, ArrayConfig(side=128, buffer_stages=stages),
+                        TileConfig(k_block=256), n_arrays=20).cycles
+        assert c.total_cycles >= dram_only - 1, (
+            f"stages={stages}: total {c.total_cycles:.0f} < DRAM time "
+            f"{dram_only:.0f}")
+        assert c.total_cycles >= c.compute_cycles - 1
+
+
+def test_one_buffer_exposes_all_dram_time():
+    """With a single buffer nothing overlaps: total = compute + dram."""
+    args = ("t", 1560, 5120, 15360)
+    one = model_layer(*args, ArrayConfig(side=128, buffer_stages=1),
+                      TileConfig(k_block=256), n_arrays=20).cycles
+    two = model_layer(*args, ArrayConfig(side=128, buffer_stages=2),
+                      TileConfig(k_block=256), n_arrays=20).cycles
+    assert one.total_cycles > two.total_cycles
+    assert one.dram_stall_cycles == pytest.approx(
+        one.total_cycles - one.compute_cycles)
+
+
+def test_more_stages_never_hurt():
+    """Adding buffer depth must be monotonically non-worsening."""
+    args = ("t", 1560, 5120, 15360)
+    totals = [model_layer(*args, ArrayConfig(side=128, buffer_stages=s),
+                          TileConfig(k_block=256), n_arrays=20
+                          ).cycles.total_cycles for s in (1, 2, 3, 4)]
+    for a, b in zip(totals, totals[1:]):
+        assert b <= a + 1e-9, f"totals not monotonic: {totals}"
+
+
+def test_deep_buffering_bottoms_out_at_the_critical_path():
+    """Two stages is enough when DRAM dominates; deeper buys nothing."""
+    args = ("t", 1560, 5120, 15360)
+    two = model_layer(*args, ArrayConfig(side=128, buffer_stages=2),
+                      TileConfig(k_block=256), n_arrays=20).cycles
+    eight = model_layer(*args, ArrayConfig(side=128, buffer_stages=8),
+                        TileConfig(k_block=256), n_arrays=20).cycles
+    assert eight.total_cycles == pytest.approx(two.total_cycles, rel=1e-6)
+
+
+# --------------------------------------------------------------------------
 # SRAM bandwidth: a continuous rate, matching rtl/sram_port.sv
 # --------------------------------------------------------------------------
 

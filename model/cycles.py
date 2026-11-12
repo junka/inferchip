@@ -325,12 +325,34 @@ def model_layer(name: str, m: int, k: int, n: int,
     dram_per_cycle = array.chip_dram_gbs * 1e9 / array.cycles_per_second
     dram_cycles = dram_bytes / max(dram_per_cycle, 1e-9)
 
-    # The arrays all overlap their loads with compute; DRAM time is compared to
-    # wall-clock compute time (not summed across arrays).
-    overlap = compute_cycles * (array.buffer_stages - 1)
-    dram_stall = max(0.0, dram_cycles - overlap)
-
-    total = compute_cycles + dram_stall
+    # ---- load/compute overlap -------------------------------------------
+    # The previous form was
+    #     overlap = compute * (stages - 1);  dram_stall = dram - overlap
+    # which is dimensionally wrong: the amount of DRAM time you can hide
+    # depends on how much you can *buffer*, not on how long the compute runs.
+    # It also let total fall below dram_cycles -- at stages=3 a layer "finished"
+    # in 429k cycles while DRAM still needed 461k to deliver its bytes, which
+    # is impossible at any buffer depth.
+    #
+    # The correct bound is two-sided: a layer cannot complete before either its
+    # compute is done or its bytes have arrived, so
+    #     total >= max(compute, dram)
+    # and buffering only removes the *pipeline fill* -- the load of the first
+    # `stages-1` chunks, which happens before there is anything to compute.
+    # With one buffer nothing overlaps at all.
+    chunks = max(1, m_tiles * n_tiles * k_blocks)
+    if array.buffer_stages <= 1:
+        # One buffer: load, compute, load, compute. Nothing hides.
+        total = compute_cycles + dram_cycles
+    else:
+        # Deep enough to stream: DRAM runs concurrently with compute. Two things
+        # can then be the critical path. Either the bytes take longer (total =
+        # dram, and the fill is already inside that), or compute does -- but
+        # compute cannot start until the first chunk lands, so it pays a
+        # one-chunk fill that DRAM does not.
+        fill = dram_cycles / chunks * (array.buffer_stages - 1)
+        total = max(compute_cycles + fill, dram_cycles)
+    dram_stall = max(0.0, total - compute_cycles)
 
     cyc = LayerCycles(
         useful_macs=useful_macs_chip, compute_cycles=compute_cycles,
