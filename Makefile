@@ -1,7 +1,7 @@
 PY ?= python3
 PYTEST ?= $(PY) -m pytest
 
-.PHONY: help budget area power cycles cycles-check edge-check sram-check timing sram-audit cache chain devmem capacity synth synth-sky130 sim sim-tile sim-layer sim-vl sim-vl-128 sim-all json test lint clean
+.PHONY: help budget area power cycles cycles-check edge-check sram-check timing sram-audit cache chain devmem capacity tps synth synth-sky130 sim sim-tile sim-layer sim-vl sim-vl-128 sim-all json test lint clean
 
 help:
 	@echo "infchip — stage 0 (model + spec)"
@@ -19,6 +19,7 @@ help:
 	@echo "  make chain    L1 -> L2 -> DRAM -> DMA -> host, end to end"
 	@echo "  make devmem   device DRAM scaling: what 1 TB would cost"
 	@echo "  make capacity the 128 GB decision: what it does and does not buy"
+	@echo "  make tps      single-stream 200 tok/s: routes and costs"
 	@echo "  make synth    Yosys synthesis: cell counts, MAC-area check"
 	@echo "  make synth-sky130  same, with real Sky130 cell areas"
 	@echo "  make sim      systolic-array RTL testbench (S=8)"
@@ -100,6 +101,11 @@ devmem:
 # what RUNS. These are different walls at different model sizes.
 capacity:
 	$(PY) -m model.capacity_plan
+
+# The single-stream tok/s target. Decode is bandwidth-bound and batch 1
+# amplifies nothing, so this is a DRAM-interface question, not a MAC one.
+tps:
+	$(PY) -m model.throughput_target
 
 # Yosys synthesis: generic cell/transistor counts for a PE and small arrays.
 # Gives an independent estimate of area_power.mac_um2 (the largest cost term).
