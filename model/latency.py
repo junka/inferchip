@@ -116,7 +116,7 @@ def evaluate(cfg: ChipConfig, dit: "DiTWorkload | None" = None,
 def fixed_overhead_w(cfg: "ChipConfig | None" = None) -> float:
     """Power drawn even with the arrays idle: DRAM, PHY, PCIe, leakage.
 
-    This is the number that makes a 150 W part unable to spend 150 W on MACs.
+    This is the number that makes a 300 W part unable to spend 300 W on MACs.
     """
     cfg = ChipConfig() if cfg is None else cfg
     a = area_estimate(cfg)
@@ -124,7 +124,7 @@ def fixed_overhead_w(cfg: "ChipConfig | None" = None) -> float:
 
 
 def power_limited_compute_cost(cfg: "ChipConfig | None" = None,
-                               power_budget_w: float = 150.0) -> float:
+                               power_budget_w: float = 300.0) -> float:
     """W of compute power available once the fixed overhead is paid."""
     return max(0.0, power_budget_w - fixed_overhead_w(cfg))
 
@@ -155,7 +155,7 @@ def time_to_target(target_s: float, dit: "DiTWorkload | None" = None,
     }
 
 
-def levers(dit: "DiTWorkload | None" = None, power_budget_w: float = 150.0,
+def levers(dit: "DiTWorkload | None" = None, power_budget_w: float = 300.0,
            base_tops: float = 1372.0, base_bw: float = 256.0) -> List[Dict[str, object]]:
     """The ways to make image generation faster, each costed.
 

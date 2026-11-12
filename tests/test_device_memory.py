@@ -26,14 +26,19 @@ def test_channels_scale_with_capacity_past_32gb():
     assert b.phy_mm2 == pytest.approx(2 * a.phy_mm2)
 
 
-def test_current_part_is_bandwidth_driven_not_capacity_driven():
-    """24 GB needs one channel; the 256 GB/s target needs four."""
+def test_capacity_alone_needs_fewer_channels_than_bandwidth():
+    """The distinction that matters: capacity and bandwidth want different pins.
+
+    24 GB needs one channel for capacity; 256 GB/s needs four; the decided
+    512 GB/s needs eight. A part sized for capacity alone would be badly
+    under-provisioned for decode.
+    """
     from model.area_power import ChipConfig
     cfg = ChipConfig()
     o24 = lpddr_scaling(24, bandwidth_gbs=cfg.bw_gbs)
-    o64 = lpddr_scaling(64, bandwidth_gbs=cfg.bw_gbs)
-    assert o24.pins == 256, "should reproduce the real 4-channel part"
-    assert o64.pins == 256, "64 GB still fits the same 4 channels"
+    o24_at256 = lpddr_scaling(24, bandwidth_gbs=256.0)
+    assert o24.pins == 512, "the decided part is 512 GB/s = 8 channels"
+    assert o24_at256.pins == 256, "256 GB/s is 4 channels"
     assert "bandwidth" in o24.note
 
 

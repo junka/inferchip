@@ -110,7 +110,9 @@ class ChipConfig:
     name: str = "D1"
     node: TechNode = N5
     peak_tops: float = 1372.0        # dense INT8-equivalent (28 arrays x 49)
-    bw_gbs: float = 256.0            # DRAM bandwidth, GB/s
+    # 512 GB/s: the single-stream 200 tok/s target needs 421 (decode reads
+    # 2.106 GB/token at 4 bit). 256 GB/s gives 122. See docs/target.md.
+    bw_gbs: float = 512.0            # DRAM bandwidth, GB/s
     dram_gb: float = 128.0           # device DRAM capacity, GB
     sram_mb: float = 64.0            # L2 SRAM
     util_sustained: float = 0.30     # realistic long-run array utilisation

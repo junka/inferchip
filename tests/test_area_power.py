@@ -99,8 +99,12 @@ def test_more_bandwidth_means_a_wider_phy():
     assert narrow.lpddr_phy_width < wide.lpddr_phy_width
     assert narrow.lpddr_phy_width % 32 == 0
     assert wide.lpddr_phy_width % 32 == 0
-    # 256 GB/s at 8533 GT/s/pin should land near 240-256 pins.
-    assert 224 <= ChipConfig().lpddr_phy_width <= 288
+    # 256 GB/s at 8533 GT/s/pin lands near 240-256 pins. Kept as the historical
+    # reference point: the default moved to 512 GB/s for the 200 tok/s target,
+    # and this pins the derivation rather than the current default.
+    assert 224 <= ChipConfig(bw_gbs=256.0).lpddr_phy_width <= 288
+    # The live default must be the 512 GB/s part.
+    assert ChipConfig().lpddr_phy_width == 512
 
 
 def test_bandwidth_change_moves_die_area():

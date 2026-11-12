@@ -60,28 +60,38 @@ def test_activation_traffic_is_the_minority(dit):
 # The binding constraint must be right
 # --------------------------------------------------------------------------
 
-def test_baseline_is_bandwidth_bound_for_image_gen(dit):
-    """At 1372 TOPS / 256 GB/s the DiT re-reads 321 GB per image.
+def test_the_bandwidth_decision_flipped_image_gen_to_compute_bound(dit):
+    """512 GB/s moved image generation from bandwidth- to compute-bound.
 
-    AI = FLOPs/bytes ~ 2146 F/B against an effective ridge of ~2680 F/B, so
-    bandwidth is the binding constraint. If this flips, the whole
-    recommendation changes: buying TOPS stops helping and buying DRAM helps.
+    This is a real consequence of the 200 tok/s decision, not a test detail.
+    At 256 GB/s the DiT was bandwidth-bound (2.05 s bandwidth vs 1.91 s
+    compute), which is why the array was "pinned" at the crossover and buying
+    TOPS stopped helping. Doubling DRAM halves the bandwidth time to 1.02 s,
+    so compute binds again -- and more TOPS now WOULD make images faster.
+
+    Both halves are asserted so the flip cannot happen silently.
     """
-    lat = evaluate(ChipConfig(), dit, weight_bits=8, batch=1)
-    assert lat.bound == "bandwidth", f"expected bandwidth-bound, got {lat.bound}"
-    assert lat.t_bandwidth > lat.t_compute
+    narrow = evaluate(ChipConfig(bw_gbs=256.0), dit, weight_bits=8, batch=1)
+    wide = evaluate(ChipConfig(), dit, weight_bits=8, batch=1)
+    assert narrow.bound == "bandwidth"
+    assert wide.bound == "compute"
+    assert wide.image_s < narrow.image_s
 
 
-def test_more_tops_does_not_help_when_bandwidth_bound(dit):
-    """The load-bearing consequence. Doubling the array must not cut latency."""
+def test_more_tops_now_helps_image_gen(dit):
+    """The consequence that reverses the old recommendation.
+
+    With bandwidth no longer binding, extra array area buys image latency.
+    """
     base = evaluate(ChipConfig(), dit, 8, 1)
     doubled = evaluate(ChipConfig(peak_tops=2744), dit, 8, 1)
-    assert doubled.image_s == pytest.approx(base.image_s)
+    assert doubled.image_s < base.image_s * 0.85
 
 
-def test_more_bandwidth_does_help_when_bandwidth_bound(dit):
-    base = evaluate(ChipConfig(), dit, 8, 1)
-    wide = evaluate(ChipConfig(bw_gbs=512), dit, 8, 1)
+def test_more_bandwidth_still_helped_at_256_gbs(dit):
+    """Keep the historical relation: at the old interface, DRAM was the lever."""
+    base = evaluate(ChipConfig(bw_gbs=256.0), dit, 8, 1)
+    wide = evaluate(ChipConfig(bw_gbs=512.0), dit, 8, 1)
     assert wide.image_s < base.image_s
 
 
@@ -188,10 +198,19 @@ def test_baseline_image_time_is_seconds_not_minutes(dit):
     assert 0.5 < lat.image_s < 8.0, f"{lat.image_s:.2f}s implausible for a FLUX-class model"
 
 
-def test_batch_1_does_not_beat_the_power_floor(dit):
-    """Even an infinite array cannot beat FLOPs / (available compute power)."""
-    oh = fixed_overhead_w()
-    eff_tops = (150 - oh) / 0.16
-    floor = dit.per_image_flops() / (eff_tops * TOPS)
+def test_batch_1_does_not_beat_either_floor(dit):
+    """Even an infinite array cannot beat the power floor OR the DRAM floor.
+
+    The budget is 300 W (raised from 150 when the design was re-scoped). With a
+    very large array, compute is clamped by `power_limited_compute_cost`, so
+    image time should equal whichever of the two floors is larger -- never
+    less than both.
+    """
+    from model.latency import power_limited_compute_cost
+    eff_tops = power_limited_compute_cost(ChipConfig(), 300.0) / 0.16
+    compute_floor = dit.per_image_flops() / (eff_tops * TOPS)
     lat = evaluate(ChipConfig(peak_tops=100000), dit, 8, 1)
-    assert lat.image_s >= floor * 0.9
+    elbow = max(compute_floor, lat.t_bandwidth)
+    assert lat.image_s == pytest.approx(elbow, rel=0.05), (
+        f"image {lat.image_s:.2f}s should equal the binding floor "
+        f"(compute {compute_floor:.2f}, bandwidth {lat.t_bandwidth:.2f})")

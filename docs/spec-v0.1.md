@@ -577,28 +577,28 @@ DRAM interface, and the software stack; not the multiplier organisation.
 
 | Metric | Target | Note |
 |---|---|---|
-| Decode throughput (W1, ctx 8k, FP4 experts) | **≥ 50 tok/s** | bandwidth-bound |
+| Decode throughput (W1, ctx 8k, FP4 experts) | **≥ 200 tok/s single-stream** | 512 GB/s gives 243; see `docs/target.md` |
 | Prefill (4k prompt) | ≤ 0.5 s | TTFT |
 | Image generation (W2, 1024², 28 steps) | **≤ 3 s (measured 2.05 s)** | **bandwidth-bound**; see `docs/latency.md` |
 | Peak dense compute | **~1.4 POPS INT8-equivalent** | already above what 150 W can feed |
-| DRAM bandwidth | **256 GB/s** | image gen is bandwidth-bound; this is the real lever |
+| DRAM bandwidth | **512 GB/s** | 8 LPDDR5X channels; decode reads 2.1 GB/token |
+| DRAM capacity | **128 GB** | fits the 4→8 channel interface; see `docs/capacity-plan.md` |
 | On-die SRAM | 64 MB | see §5.1, cheap in area at this scale |
-| Die area | **~359 mm²** | ±40%; N5 |
-| TDP / peak burst | **154 W / 286 W** | throttle policy mandatory |
+| Die area | **~372 mm²** | ±40%; N5; was 359 at 256 GB/s |
+| TDP / peak burst | **173 W / 305 W** | throttle policy mandatory; burst exceeds 300 W |
 | Package + DRAM power | included above | |
-| Silicon cost | **~$139/die** @ ~119 good dies/wafer | excludes NRE |
+| Silicon cost | **~$146/die** @ ~119 good dies/wafer | excludes NRE; was $139 at 256 GB/s |
 | Process | N5 | N6 is +1% silicon cost but +32% power |
 
-> **The open decision (revised):** image generation is **bandwidth-bound**, not
-> compute-bound (2.05 s DRAM vs 1.91 s compute). So:
-> - The array size is **pinned**: compute time equals the 2.05 s bandwidth time
->   at **1282 TOPS**. The current 1372 is only 7% above that. Shrinking the
->   array past 1282 makes images slower; growing it buys nothing.
-> - The real levers are **step count** (28 → 16 steps is −43% latency) and
->   **DRAM bandwidth**, not TOPS.
-> - See `docs/latency.md`. The "3 s vs 6 s halves the chip" tradeoff from
->   v0.1 assumed compute-bound and **still holds only if you also cut the step
->   count**; re-derive it before acting on it.
+> **Revised again at 512 GB/s (2026-11-12):** the 200 tok/s single-stream
+> decision doubled DRAM bandwidth, which **halved the image-generation
+> bandwidth time to 1.02 s**. Compute now binds at 1.91 s, so the earlier
+> "array is pinned, TOPS buy nothing" conclusion **no longer holds** — more
+> TOPS would now cut image latency. See `docs/target.md` §7.
+>
+> What still holds: **step count** remains the largest lever (28 → 16 steps is
+> −43%), and decode throughput is entirely a DRAM question — it uses 0.1% of
+> the MACs, so no amount of array area changes it.
 >
 > Do not size SRAM from the KV cache; size it from the largest single-block
 > working set plus pipeline stages. At this scale 64 MB is only 5% of the die —
@@ -610,13 +610,13 @@ DRAM interface, and the software stack; not the multiplier organisation.
 
 | | |
 |---|---|
-| Die (N5) | **~359 mm²** (326 mm² core + 10% whitespace) |
-| Composition | fabric 76%, L2 SRAM 5%, control 3%, PHY 5%, misc 2% |
+| Die (N5) | **~372 mm²** (338 mm² core + 10% whitespace) |
+| Composition | fabric 81%, L2 SRAM 5%, PHY 8%, control 3%, misc 2% |
 | Binding area constraint | **MAC count**, not power density |
-| TDP | **154 W** @ 45% util (0.43 W/mm² — thermally easy) |
-| Peak burst | **286 W** @ 95% util (0.80 W/mm² — needs throttle) |
-| Silicon | **$139/die** at 73.6% yield, 118 good dies/wafer |
-| BOM | **$156** incl. package + test, **excluding NRE** |
+| TDP | **173 W** @ 45% util (0.47 W/mm² — thermally easy) |
+| Peak burst | **305 W** @ 95% util (0.82 W/mm² — needs throttle; 5 W over the 300 W ceiling) |
+| Silicon | **$146/die** at 72.8% yield, 113 good dies/wafer |
+| BOM | **~$163** incl. package + test, **excluding NRE** |
 
 The scary number is not power — it is that **N5 masks alone are $3–6M**, before
 EDA, PHY IP, or the team. This part needs unit volume to amortise. That is a
@@ -690,7 +690,7 @@ Track decisions here with dates. Unresolved items are ranked by cost.
 | # | Decision | Status | Blocks |
 |---|---|---|---|
 | D1 | Process node: N6 vs N5/N4 | open | cost model, EDA choice |
-| D2 | DRAM: LPDDR5X 256b vs 512b | open | package, PHY licence, bandwidth |
+| D2 | ~~DRAM: 256b vs 512b~~ — **RESOLVED 2026-11-12: 512 GB/s (8 channels, 512-bit).** 256 GB/s gives 122 tok/s; the 200 target needs 421. Costs +11 mm², +19 W. See `docs/target.md` | **closed** | — |
 | D3 | SRAM budget: 64 vs 128 vs 256 MB | open | area, yield, cost |
 | D4 | Tensor array shape (see `docs/microarch.md`) | open | everything in RTL |
 | D5 | Single-die vs 2.5D (compute + DRAM) | open | package cost |
