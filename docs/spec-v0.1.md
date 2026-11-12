@@ -441,6 +441,109 @@ Next: full-flow synthesis against a real N5 liberty under NDA, which would take
 this from ±40% to ±10%; and an RTL read path so `sram_stall`/`dram_stall` become
 measurable.
 
+### 3.15 Stage-6 status: frequency, and a divider that would have killed it (2026-11-12)
+
+`f_ghz = 1.5` has been a pure assumption since §1 — and it is the multiplier on
+*every* latency number in the project (`cycles.py` converts cycles to seconds
+with it, `area_power.py` derives TOPS/mm² from it). `make timing` now measures
+what can be measured.
+
+**No real STA is available here.** The PyPI `sky130` package ships LEF/GDS but
+no liberty timing file, the `.lib` this project generates from LEF has
+placeholder delays, and there is no SPICE simulator. So what is measured is
+**logic depth** via Yosys `ltp` on the synthesized netlist — a real
+measurement, not an estimate — and the one remaining unknown (delay per level)
+is stated as a labelled assumption with a sensitivity range.
+
+| Block | Depth (sky130 cells) | Cells | Note |
+|---|---|---|---|
+| `mac_pe` | 36 | 675 | multiplier + accumulator |
+| `tile_sram` | **8** | 13,416 | operand feeder |
+| `sram_port` | 11 | 111 | credit accounting |
+| `acc_drain` | 4 | 2,852 | one row per cycle |
+| **`array_layer`** | **42** | 59,672 | feeder → mesh → drain |
+
+#### The finding: a modulo was the longest path in the chip
+
+`tile_sram` measured **109 levels** before the fix — nearly 3× the PE, making it
+the longest path in the design. The cause was my own address arithmetic:
+
+```systemverilog
+assign run_buf = (gk / K_BLOCK) % N_BUF;   // N_BUF = 3
+```
+
+A modulo by a non-power-of-two compiles to an **actual divider** (measured
+separately at 124 levels, 1,084 cells), because as far as the synthesizer knows
+the divisor is a variable. Both values are just counters. They are now
+registered (an in-block address, a k-block index, a 2-bit buffer index, all
+advancing in lockstep with `t_cycle`):
+
+```systemverilog
+buf_idx <= (buf_idx == NB - 2'd1) ? 2'd0 : buf_idx + 2'd1;
+```
+
+Result: **109 → 18 levels**, and 21.4k → 18.1k cells.
+
+> **Why this matters beyond the fix.** The RTL simulated correctly for weeks
+> while carrying a divider that would have made 1.5 GHz impossible. Simulation
+> cannot see depth; the cycle model counts cycles, not nanoseconds. A frequency
+> claim is only checkable *after synthesis*, and this project had never
+> synthesized the feeder — only the PE. The dress rehearsal was in the wrong
+> room.
+
+#### What the depth implies for the clock
+
+At 1.5 GHz the period is 667 ps. Spread over 42 levels that is **15.9 ps per
+level**. A public FO4 estimate at N5 is 11–18 ps, so 42 levels costs 462–756 ps
+against a 667 ps budget:
+
+| Node | FO4 (ps) | Implied clock at depth 42 | 1.5 GHz? |
+|---|---|---|---|
+| sky130 (130 nm) | 60–110 | 0.22–0.40 GHz | no |
+| N7 | 14–22 | 1.08–1.70 GHz | marginal |
+| N5 | 11–18 | 1.32–2.16 GHz | **marginal** |
+| N4 | 10–17 | 1.40–2.38 GHz | marginal |
+
+So 1.5 GHz is *not absurd*, but it is **not established** either — it closes at
+the fast corner and misses at the slow corner. Treat it as a target, not a fact.
+
+#### A useful negative result: array size does not set frequency
+
+Measured across S = 2/4/8/16, depth is **flat at 38 levels**. Each PE is fed by
+registers and the mesh adds no combinational hop between neighbours, so a
+128×128 array clocks the same as an 8×8 one. Frequency is a *cell-design*
+problem (the PE's multiply-accumulate), not an array-size problem.
+
+> **Caveat, and it is a big one:** depth sees no wires. This is a flat cell
+> count with no placement or routing; broadcasting to 128 rows means long wires,
+> and at 128×128 the interconnect — not the logic — is the part most likely to
+> break. Clock skew, OCV and IR drop are all ignored. A real answer needs a PDK
+> with timing plus place-and-route.
+
+Next: the physical-design path (real liberty + P&R) is the only way to convert
+"marginal" into a number.
+
+#### If it does not close: pipelining the PE
+
+Measured, as a fallback (`sim/run_timing.py` does not build this variant; the
+numbers are from the same `ltp` flow on an edited PE):
+
+| Variant | Depth | Cost |
+|---|---|---|
+| as built | 36 | — |
+| product register inserted (`prod_r`) | **24** | +1 cycle latency per PE |
+| operands taken from the PE's own register stage | **24** | +1 cycle, uniform across the array |
+
+The multiply-accumulate splits cleanly into a 24-level multiplier path and an
+18-level adder path. Registering between them drops the longest path from 36 to
+24 levels, which buys ~50% more frequency. The price is one extra cycle of
+latency per PE — which shifts the whole `cycles.py` contract by `2(S-1)` cycles
+per reduction, well under 1% at K_BLOCK ≫ S, so the loss model does not move.
+
+That option is *available*, not adopted: it changes the verified scheduling
+contract (`rtl/sys_array.sv` documents it and `sim/test_sys_array.py` asserts
+it), so it should be taken only if a real STA says 1.5 GHz misses.
+
 ## 4. Roofline position (this is the whole architecture argument)
 
 At INT8 on a 1000-TOPS / 1600-GB/s machine:
