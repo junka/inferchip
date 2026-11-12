@@ -1,7 +1,7 @@
 PY ?= python3
 PYTEST ?= $(PY) -m pytest
 
-.PHONY: help budget area power cycles cycles-check edge-check sram-check timing sram-audit cache chain devmem synth synth-sky130 sim sim-tile sim-layer sim-vl sim-vl-128 sim-all json test lint clean
+.PHONY: help budget area power cycles cycles-check edge-check sram-check timing sram-audit cache chain devmem capacity synth synth-sky130 sim sim-tile sim-layer sim-vl sim-vl-128 sim-all json test lint clean
 
 help:
 	@echo "infchip — stage 0 (model + spec)"
@@ -18,6 +18,7 @@ help:
 	@echo "  make cache    two-level memory: roles, latency, what is missing"
 	@echo "  make chain    L1 -> L2 -> DRAM -> DMA -> host, end to end"
 	@echo "  make devmem   device DRAM scaling: what 1 TB would cost"
+	@echo "  make capacity the 128 GB decision: what it does and does not buy"
 	@echo "  make synth    Yosys synthesis: cell counts, MAC-area check"
 	@echo "  make synth-sky130  same, with real Sky130 cell areas"
 	@echo "  make sim      systolic-array RTL testbench (S=8)"
@@ -94,6 +95,11 @@ chain:
 # sold attached to channels, and channels are die area.
 devmem:
 	$(PY) -m model.device_memory
+
+# The 128 GB capacity decision. Capacity decides what FITS; bandwidth decides
+# what RUNS. These are different walls at different model sizes.
+capacity:
+	$(PY) -m model.capacity_plan
 
 # Yosys synthesis: generic cell/transistor counts for a PE and small arrays.
 # Gives an independent estimate of area_power.mac_um2 (the largest cost term).

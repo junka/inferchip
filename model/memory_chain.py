@@ -145,26 +145,21 @@ def load_time_s(weight_bits: float = 4.0, pcie_gbs: float = 32.0) -> Dict:
 
 
 def dram_capacity_conflict(weight_bits: float = 4.0,
-                           device_gb: float = 24.0,
+                           device_gb: float = 128.0,
                            pcie_gbs: float = 32.0) -> Dict[str, object]:
-    """Does both models fit in device DRAM at once?
+    """Do both models fit in device DRAM at once?
 
-    It does not, and the spec says nothing about it. 19.1 GB (LLM) + 8.2 GB
-    (DiT) at 4 bit is 27.3 GB against a 24 GB device: short by 3.3 GB.
+    They did not when the device had 24 GB: 19.1 + 8.2 = 27.3 GB at 4 bit,
+    short by 3.3 GB. Each number was right on its own -- the 24 GB was chosen
+    while only the LLM was being sized, and the DiT was added later without
+    re-summing. That is the classic shape of this error: every term correct,
+    the total wrong.
 
-    This is the kind of error that survives because each number is right on its
-    own. The DRAM capacity was chosen when only the LLM was being sized, and
-    the DiT was added later without re-checking the sum.
-
-    Three ways out, and they are a product decision rather than an engineering
-    one:
-      swap      load one model at a time. Each fits alone; switching costs a
-                PCIe reload, which is fatal if a user alternates chat and
-                image generation interactively.
-      bigger    32 GB fits both with headroom. Costs more DRAM packages; DRAM
-                is not the area constraint.
-      stream    leave the DiT on the host and load it per image (0.26 s each,
-                13% on a 2.05 s image) and contend with the LLM on the link.
+    Resolved 2026-11-12 by moving to 128 GB, which is the largest capacity the
+    existing 4-channel LPDDR5X interface can hold -- so it costs no new pins.
+    The function keeps the 24 GB option visible because a part with that
+    capacity would face these tradeoffs, and a future cost-reduced variant
+    might revisit it.
     """
     llm = build_moe_llm()
     dit = build_dit()
@@ -178,9 +173,10 @@ def dram_capacity_conflict(weight_bits: float = 4.0,
         "device_gb": device_gb,
         "fits": total <= device_gb,
         "shortfall_gb": max(0.0, total - device_gb),
+        "headroom_gb": max(0.0, device_gb - total),
         "swap_cost_s": min(llm_gb, dit_gb) * GB / (pcie_gbs * GB),
         "stream_dit_s": dit_gb * GB / (pcie_gbs * GB),
-        "recommended_device_gb": 32.0,
+        "fits_at_24gb": total <= 24.0,
     }
 
 
@@ -337,23 +333,16 @@ def main() -> int:
           f"{cc['total_gb']:.1f} GB")
     print(f"  device DRAM          {cc['device_gb']:.0f} GB")
     if cc["fits"]:
-        print("  fits.")
+        print(f"  fits, with {cc['headroom_gb']:.1f} GB of headroom.")
     else:
         print(f"  DOES NOT FIT -- short by {cc['shortfall_gb']:.1f} GB.")
-    print(f"\n  Each number was right on its own: 24 GB was chosen while only the")
-    print(f"  LLM was being sized, and the DiT was added later without")
-    print(f"  re-summing. Options:")
-    print(f"    swap     one model at a time; each fits. Switch costs "
-          f"{cc['swap_cost_s']:.2f} s")
-    print(f"             of PCIe reload -- fatal for interactive alternation.")
-    print(f"    bigger   {cc['recommended_device_gb']:.0f} GB fits both with "
-          f"headroom. DRAM is not the")
-    print(f"             area constraint; this is the clean fix.")
-    print(f"    stream   DiT per image: {cc['stream_dit_s']:.2f} s each, 13% on a "
-          f"2.05 s image,")
-    print(f"             and contends with the LLM on the same link.")
-    print(f"\n  This is a product decision, not an engineering one, and it")
-    print(f"  changes the DRAM part. Recorded as an open item.")
+    print(f"\n  This was a real conflict at the original 24 GB spec "
+          f"({'fits' if cc['fits_at_24gb'] else 'did not fit'}).")
+    print(f"  Each number was right alone: 24 GB was chosen while only the LLM")
+    print(f"  was being sized, and the DiT was added later without re-summing.")
+    print(f"  Resolved to 128 GB, which is the largest capacity the existing")
+    print(f"  4-channel interface can hold -- so no new pins. See D8 and")
+    print(f"  docs/capacity-plan.md.")
 
     print("\n-- 5. L2's spec is not a free variable --")
     print(f"\n  {'tiling policy':<32} {'B/cyc':>9} {'TB/s':>8} {'W':>7}")

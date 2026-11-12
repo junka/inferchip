@@ -57,12 +57,22 @@ def test_l2_bandwidth_depends_on_tiling_policy():
         "sensitive to the scheduler and this can be simplified")
 
 
-def test_device_dram_is_short_for_both_models():
-    """A real spec conflict: 19.1 + 8.2 GB against a 24 GB device."""
+def test_both_models_fit_the_decided_capacity():
+    """128 GB holds 27.3 GB of weights with room for KV."""
     c = dram_capacity_conflict()
+    assert c["fits"]
+    assert c["headroom_gb"] > 50
+
+
+def test_the_original_24gb_spec_would_have_been_short():
+    """Keep the history: 24 GB was 3.3 GB short, and it was not noticed.
+
+    If this ever stops being true, the model sizes changed and the capacity
+    decision should be re-derived rather than assumed still correct.
+    """
+    c = dram_capacity_conflict(device_gb=24.0)
     assert not c["fits"]
-    assert c["shortfall_gb"] > 2.0
-    assert c["recommended_device_gb"] >= c["total_gb"]
+    assert c["shortfall_gb"] == pytest.approx(3.3, abs=0.2)
 
 
 def test_load_time_is_a_one_off_not_a_constraint():

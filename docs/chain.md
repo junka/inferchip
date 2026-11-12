@@ -56,32 +56,27 @@ Decode reads the active parameter set once per token: 4.21 B params, which at
 | 50 | 105.3 | **FAIL 3.3×** |
 
 Host streaming fails by 2–3× even at 4 bit, and the LLM weights alone are 19.1
-GB. **That is what the 24 GB of device DRAM is for** — it is not a capacity
+GB. **That is what device DRAM residency is for** — it is not a capacity
 convenience, it is the condition for running at all.
 
-## 4. A real spec conflict: 24 GB is short
+## 4. The 24 GB shortfall — resolved to 128 GB
 
 | | at 4 bit |
 |---|---|
 | LLM | 19.1 GB |
 | DiT | 8.2 GB |
 | **both** | **27.3 GB** |
-| device DRAM in spec | 24 GB |
+| device DRAM, original spec | 24 GB |
 | **shortfall** | **3.3 GB** |
 
 Each number was individually right. The 24 GB was chosen while only the LLM was
 being sized; the DiT was added later and the sum was never re-checked. That is
 the classic shape of this error — every term correct, the total wrong.
 
-Three ways out, and they are a **product decision**:
-
-| Option | Cost | Verdict |
-|---|---|---|
-| swap models | 0.26 s PCIe reload per switch | fatal if users alternate chat and image gen interactively |
-| **32 GB device DRAM** | more LPDDR5X packages | **clean fix; DRAM is not the area constraint** |
-| stream DiT per image | 0.26 s/image = 13% of a 2.05 s image | marginal, and contends with the LLM on the link |
-
-Recorded as an open item. It changes the DRAM part.
+**Resolved 2026-11-12: device DRAM is now 128 GB** (see `docs/capacity-plan.md`).
+128 GB happens to be the largest capacity the current 4-channel interface can
+hold, so the decision costs no new pins or PHY area. It leaves ample room for
+MoE's total-weight footprint and for long-context KV.
 
 ## 5. Is there a faster link than PCIe?
 
@@ -135,7 +130,7 @@ and that needs ~105 GB/s. Gen6 x16 and NVLink clear it; PCIe Gen5 x16 does not.
 | L2 capacity | **DECIDED** | 64 MB |
 | L2 read bandwidth | **DEPENDS** | 0.20–1.44 TB/s — set by the tiling policy |
 | L2 banking / prefetch depth | **BLOCKED** | needs a scheduler model |
-| DRAM capacity | **DECIDED** | 24 GB (short — see §4) |
+| DRAM capacity | **DECIDED** | 128 GB |
 | DRAM bandwidth | **DECIDED** | 256 GB/s (capability) |
 | DMA descriptors / engine | **BLOCKED** | needs the L2↔DRAM transfer contract |
 | PCIe | **DECIDED** | 8 lanes Gen5 = 32 GB/s |
