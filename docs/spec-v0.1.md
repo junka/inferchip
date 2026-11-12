@@ -690,6 +690,8 @@ Track decisions here with dates. Unresolved items are ranked by cost.
 | D5 | Single-die vs 2.5D (compute + DRAM) | open | package cost |
 | D6 | FP4 block scale: MX E8M0 vs NVFP4 FP8 | open | accuracy study |
 | D7 | Which open RISC-V core | open | software team |
+| D8 | **Device DRAM 24 GB is short** — LLM 19.1 + DiT 8.2 = 27.3 GB at 4 bit. Options: 32 GB, swap models, or stream DiT | **open, blocks the DRAM part** | package, cost, product behaviour |
+| D9 | Host link: PCIe Gen5 x8 vs x16/Gen6. Faster links only shorten a once-per-boot load; see `docs/chain.md` §5 | open, low urgency | host interface, IP licence |
 
 ---
 
