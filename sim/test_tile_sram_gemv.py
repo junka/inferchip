@@ -87,7 +87,7 @@ async def run_to_end(dut, limit=None):
         b = int(dut.b_out_packed.value)
         samples.append((
             [((a >> (8 * i)) & 0xFF) for i in range(S)],
-            [((b >> (8 * i)) & 0xFF) for i in range(S)],
+            [((b >> (8 * i)) & 0xFF) for i in range(R_SPLIT * S)],
             tc,
         ))
         assert n < cap, "stream never finished"
@@ -191,6 +191,45 @@ async def test_gemv_rows_beyond_split_are_idle(dut):
     for j in range(R_SPLIT, S):
         assert all(s[0][j] == 0 for s in samples), (
             f"row {j} should be idle but produced data")
+
+
+@cocotb.test()
+async def test_gemv_b_lanes_carry_each_columns_own_k(dut):
+    """Segment j, column c must present B[k_j][c] -- all S columns, not one.
+
+    The memory layout is b_m[col*K_BLOCK + k], so a segment's S bytes for a
+    given k are strided, not contiguous. Reading them as contiguous is the
+    obvious mistake and produces a transposed result that still looks
+    plausible, which is why this is checked explicitly.
+    """
+    cocotb.start_soon(Clock(dut.clk, 10, unit="ns").start())
+    await reset_dut(dut)
+
+    if R_SPLIT == 1:
+        return
+
+    a_fill = lambda i, k: (k + i) & 0xFF
+    b_fill = lambda i, k: (k * 7 + i * 3) & 0xFF
+    assert N_KB <= N_BUF, "this bench preloads, so N_KB <= N_BUF"
+    for kb in range(N_KB):
+        await load_kblock(dut, kb, a_fill, b_fill)
+
+    samples = await run_to_end(dut)
+    seg = (K_BLOCK + R_SPLIT - 1) // R_SPLIT
+
+    for a_s, b_s, tc in samples:
+        if tc >= N_KB * seg:
+            continue
+        block = tc // seg
+        local = tc % seg
+        for j in range(R_SPLIT):
+            k = block * K_BLOCK + local + j * seg
+            for c in range(S):
+                want = b_fill(c, k) & 0xFF
+                got = b_s[j * S + c]
+                assert got == want, (
+                    f"t_cycle {tc} seg {j} col {c}: B={got}, want {want} "
+                    f"(k={k})")
 
 
 @cocotb.test()

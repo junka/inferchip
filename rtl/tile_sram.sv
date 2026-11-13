@@ -81,8 +81,11 @@ module tile_sram #(
     output reg  [15:0]           t_cycle,     // supplied steps since start
 
     // ---- skewed operands to the array ------------------------------------
-    output wire signed [8*S-1:0] a_out_packed,
-    output wire signed [8*S-1:0] b_out_packed,
+    // A: one byte per array row (R_SPLIT of them carry data in GEMV mode).
+    // B: R_SPLIT segments of S columns each. With R_SPLIT=1 this is 8*S, so
+    //    the port width is unchanged for every existing user.
+    output wire signed [8*S-1:0]              a_out_packed,
+    output wire signed [8*S*R_SPLIT-1:0]      b_out_packed,
 
     // ---- bandwidth counters (for measurement, not for control) -----------
     output wire [31:0]           sram_steps,
@@ -239,7 +242,7 @@ module tile_sram #(
     // K_BLOCK deep (an assumption the parameters must respect; see the note at
     // the end of the module). This also removes the division Icarus rejected
     // inside generate bodies, which turned out to be the right answer anyway.
-    genvar j;
+    genvar j, gb;
     wire [1:0] buf_prv = (buf_idx == 2'd0) ? NB - 2'd1 : buf_idx - 2'd1;
 
     generate
@@ -276,38 +279,50 @@ module tile_sram #(
         end else begin : G_GEMV
             // ---- K split across segments ---------------------------------
             // Within each k-block, segment j reads its own contiguous chunk:
-            // addr_idx runs 0..SEG-1 and row j reads addr_idx + j*SEG. No
-            // wrap and no skew -- every byte a row needs is in the SAME
-            // k-block, because the split is inside the block, not across it.
+            // addr_idx runs 0..SEG-1 and segment j reads addr_idx + j*SEG.
+            // No wrap and no skew -- every byte a segment needs is in the
+            // SAME k-block, because the split is inside the block.
+            //
+            // A: one scalar per segment (the activation for that k),
+            //    broadcast down the segment's row.
+            // B: S bytes per segment, one per array column. The memory layout
+            //    is b_m[col*K_BLOCK + k], so column c's byte for segment j is
+            //    at c*K_BLOCK + (addr_idx + j*SEG).
             for (j = 0; j < S; j = j + 1) begin : G_READ
-                wire              in_seg;
-                wire [KW-1:0]     addr;
                 wire              in_range;
+                wire [KW-1:0]     addr;
                 wire signed [7:0] a_val;
-                wire signed [7:0] b_val;
 
-                assign in_seg = (j < R_SPLIT);
-                assign addr   = addr_idx + j * SEG;
-
-                // Valid until the segment's own chunk has been walked. Every
-                // segment covers SEG steps per k-block, so the run is
-                // N_KB*SEG steps plus the 2S-1 tail. Testing `gk < N_KB*SEG`
-                // here is wrong for rows 1..R-1 only in that their LAST
-                // address would be one short -- but addr is bounded by
-                // addr_idx <= SEG-1 and j < R, so addr < K_BLOCK holds and the
-                // read is always in range. The tail just reads junk from the
-                // same block, which the array ignores.
-                assign in_range = in_seg && (gk < N_KB * SEG);
+                assign addr     = addr_idx + j * SEG;
+                assign in_range = (j < R_SPLIT) && (gk < N_KB * SEG);
 
                 assign a_val = (buf_idx == 2'd0) ? a_m0[j * K_BLOCK + addr] :
                                (buf_idx == 2'd1) ? a_m1[j * K_BLOCK + addr] :
                                                    a_m2[j * K_BLOCK + addr];
-                assign b_val = (buf_idx == 2'd0) ? b_m0[j * K_BLOCK + addr] :
-                               (buf_idx == 2'd1) ? b_m1[j * K_BLOCK + addr] :
-                                                   b_m2[j * K_BLOCK + addr];
 
                 assign a_out_packed[8*j +: 8] = in_range ? a_val : 8'sd0;
-                assign b_out_packed[8*j +: 8] = in_range ? b_val : 8'sd0;
+            end
+
+            // B lanes: R_SPLIT segments x S columns, flattened as
+            // b_out_packed[8*(seg*S + col)].
+            if (R_SPLIT > 0) begin : G_B
+                for (j = 0; j < R_SPLIT; j = j + 1) begin : G_SEG
+                    for (gb = 0; gb < S; gb = gb + 1) begin : G_COL
+                        wire              in_range;
+                        wire [KW-1:0]     addr;
+                        wire signed [7:0] b_val;
+
+                        assign addr     = addr_idx + j * SEG;
+                        assign in_range = (gk < N_KB * SEG);
+
+                        assign b_val = (buf_idx == 2'd0) ? b_m0[gb * K_BLOCK + addr] :
+                                       (buf_idx == 2'd1) ? b_m1[gb * K_BLOCK + addr] :
+                                                           b_m2[gb * K_BLOCK + addr];
+
+                        assign b_out_packed[8*(j*S + gb) +: 8] =
+                            in_range ? b_val : 8'sd0;
+                    end
+                end
             end
         end
     endgenerate
