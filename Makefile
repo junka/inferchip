@@ -1,7 +1,7 @@
 PY ?= python3
 PYTEST ?= $(PY) -m pytest
 
-.PHONY: help budget area power cycles cycles-check edge-check sram-check timing sram-audit cache chain devmem capacity tps compete soc ladder hbm4 buy dp prefill gemv tma synth synth-sky130 sim sim-tile sim-layer sim-reduce sim-gemv sim-gemv-e2e sim-vl sim-vl-128 sim-all json test lint clean
+.PHONY: help budget area power cycles cycles-check edge-check sram-check timing sram-audit cache chain devmem capacity tps compete soc ladder hbm4 buy dp prefill gemv tma next synth synth-sky130 sim sim-tile sim-layer sim-reduce sim-gemv sim-gemv-e2e sim-vl sim-vl-128 sim-all json test lint clean
 
 help:
 	@echo "infchip — stage 0 (model + spec)"
@@ -29,6 +29,7 @@ help:
 	@echo "  make prefill  prefill TTFT and image latency at the design point"
 	@echo "  make gemv     GEMV datapath: gain, and the port-width wall"
 	@echo "  make tma      TMA-style load acceleration: what applies"
+	@echo "  make next     what to build next, ranked against one measure"
 	@echo "  make synth    Yosys synthesis: cell counts, MAC-area check"
 	@echo "  make synth-sky130  same, with real Sky130 cell areas"
 	@echo "  make sim      systolic-array RTL testbench (S=8)"
@@ -181,6 +182,11 @@ gemv:
 # applies, and which two of its four properties do not.
 tma:
 	$(PY) -m model.tma
+
+# The design is balanced across array / loader / DRAM, so single fixes move
+# little. This ranks the options against the same measure.
+next:
+	$(PY) -m model.next_step
 
 # Yosys synthesis: generic cell/transistor counts for a PE and small arrays.
 # Gives an independent estimate of area_power.mac_um2 (the largest cost term).
