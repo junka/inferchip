@@ -109,3 +109,59 @@ Two implementation consequences:
    log2(R) cycle count.
 
 Both are RTL work, and both are small compared to what already exists.
+
+## 7. RTL status (2026-11-12)
+
+The first piece of the GEMV datapath is built and verified.
+
+### `sys_array` — segmented B injection
+
+K-split **cannot** be done by widening the existing feed: B flows *down* a
+column, so every row would see the same k. Each of the first `R_SPLIT` rows
+must start its own vertical segment:
+
+```systemverilog
+if (r < R_SPLIT) b_pe_in = b_in_packed[8*(r*S + c) +: 8];  // own slice
+else             b_pe_in = b_v[r-1][c];                     // normal flow
+```
+
+With `R_SPLIT = 1` the port is `8*S` wide, so **every existing instantiation
+is unchanged** — no port-width change, no regression.
+
+**Measured cost at S=8 (Yosys, generic cells):**
+
+| | LTP depth | Cells |
+|---|---|---|
+| `R_SPLIT = 1` | 40 | 47,739 |
+| `R_SPLIT = 2` | **40** | **47,673** |
+
+**Identical depth, marginally *fewer* cells.** The segmented injection is a
+per-row mux that replaces a wire; it adds no logic depth and no area. That is
+a much better result than the model assumed — the analysis priced R=2 entirely
+as an SRAM-port question, and on the array side it is free.
+
+### `gemv_reduce` — the R-way sum
+
+| | Cells (S=8) | Storage |
+|---|---|---|
+| `R = 1` | **9** | none — one pipe register |
+| `R = 2` | 2,331 | 2 × S words |
+| `R = 4` | 5,328 | 4 × S words |
+
+**R=1 is structurally free** (9 cells, no adders, no storage). That is a
+separate generate branch, put there deliberately: a first draft kept the
+storage and the `(R>1) ? ... : 0` muxes in the R=1 path and synthesised **256
+dangling accumulator registers**. A parameterised block silently acquiring cost
+in the path that should not have it survives every simulation and shows up in
+a die photo.
+
+Verified by `make sim-reduce` — 4 tests × R=1/2/4: exact column-wise sum, `done`
+pulses exactly once, signed values, and back-to-back sets.
+
+### What is not built
+
+`tile_sram` has **no K-split read mode**, so `R_SPLIT > 1` is not yet exercised
+end-to-end. The array can consume segments and the reducer can combine them,
+but nothing feeds them. That is the next piece, and it is the one the model
+says is expensive: R=2 needs 258 B/cycle against a 512 B/cycle port (fine),
+R=4 needs 516 (one byte over).
