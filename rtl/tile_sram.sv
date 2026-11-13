@@ -45,7 +45,19 @@ module tile_sram #(
     // what one clock can deliver. When demand exceeds the port, each array step
     // spans more than one clock and the extra clocks are real stall.
     parameter int DEMAND_BYTES = 0,   // 0 = unlimited (previous behaviour)
-    parameter int PORT_BYTES   = 64
+    parameter int PORT_BYTES   = 64,
+    // ---- GEMV mode -------------------------------------------------------
+    // Split the reduction across R_SPLIT segments, one per array row. Each
+    // segment walks its own contiguous chunk of k, so all R run in parallel
+    // and the array's idle rows do real work. R_SPLIT=1 is the classic
+    // skewed reduction and leaves every existing port and timing unchanged.
+    //
+    // This is NOT a wider version of the skew path. In GEMM mode the skew is
+    // what aligns A with B across the diagonal; in GEMV mode there is no
+    // diagonal to align -- m=1, so A is one scalar broadcast across the whole
+    // row, and the only thing that differs between segments is which k they
+    // are reading. So the addressing is a plain offset, not a skew.
+    parameter int R_SPLIT      = 1
 ) (
     input  wire                  clk,
     input  wire                  rst_n,
@@ -80,7 +92,14 @@ module tile_sram #(
 
     localparam int DEPTH = S * K_BLOCK;
     localparam int KW    = (K_BLOCK <= 2) ? 1 : $clog2(K_BLOCK);
-    localparam int TOTAL = N_KB * K_BLOCK + 2 * S - 1;
+    // Steps the reduction runs for. GEMM walks the whole K because the rows are
+    // skewed by j and each row sees a delayed copy of the same stream. GEMV
+    // splits k across R segments, so each segment only walks K/R steps -- the
+    // run is R times shorter, which is the entire point of the split.
+    localparam int TOTAL = (N_KB * K_BLOCK) / R_SPLIT + 2 * S - 1;
+    // Width of one segment's k range, rounded up. K_BLOCK is a multiple of
+    // R_SPLIT in every configuration we build, so this is exact.
+    localparam int SEG = (K_BLOCK + R_SPLIT - 1) / R_SPLIT;
 
     // Three flat arrays per operand: Icarus crashes on 2-D unpacked arrays, and
     // flat arrays also map directly onto separate physical macros.
@@ -171,6 +190,12 @@ module tile_sram #(
 
     localparam [1:0]       NB      = N_BUF;
     localparam [KW-1:0]    KB_LAST = K_BLOCK - 1;
+    // GEMV counts within a segment, not the whole block: row j reads
+    // addr_idx + j*SEG, so addr_idx only needs to reach SEG-1. Getting this
+    // wrong (leaving the counter at K_BLOCK) makes row j read past its own
+    // chunk and into the next k-block's data -- found in simulation as row 1
+    // returning k=96 where k=32 was expected.
+    localparam [KW-1:0]    ADDR_LAST = (R_SPLIT == 1) ? KB_LAST : (SEG - 1);
 
     assign run_kb  = kb_idx;
     assign run_buf = buf_idx;
@@ -192,7 +217,7 @@ module tile_sram #(
             if (t_cycle + 16'd1 >= TOTAL)
                 running <= 1'b0;
             t_cycle <= t_cycle + 16'd1;
-            if (addr_idx == KB_LAST) begin
+            if (addr_idx == ADDR_LAST) begin
                 addr_idx <= {KW{1'b0}};
                 kb_idx   <= kb_idx + 8'd1;
                 buf_idx  <= (buf_idx == NB - 2'd1) ? 2'd0 : buf_idx + 2'd1;
@@ -218,36 +243,72 @@ module tile_sram #(
     wire [1:0] buf_prv = (buf_idx == 2'd0) ? NB - 2'd1 : buf_idx - 2'd1;
 
     generate
-        for (j = 0; j < S; j = j + 1) begin : G_READ
-            wire         neg;
-            wire         same_kb;
-            wire [1:0]   bidx;
-            wire [KW-1:0] addr;
-            wire signed [7:0] a_val;
-            wire signed [7:0] b_val;
+        if (R_SPLIT == 1) begin : G_GEMM
+            // ---- classic skewed reduction (unchanged) --------------------
+            for (j = 0; j < S; j = j + 1) begin : G_READ
+                wire         neg;
+                wire         same_kb;
+                wire [1:0]   bidx;
+                wire [KW-1:0] addr;
+                wire signed [7:0] a_val;
+                wire signed [7:0] b_val;
 
-            // Out of range in either direction: before the first index, or past
-            // the last one (gi >= N_KB*K_BLOCK). Both must emit zero, not read
-            // an unloaded buffer.
-            assign neg     = (gk < j) || ((gk - j) >= N_KB * K_BLOCK);
-            // gi = gk - j sits in the previous k-block exactly when the skew j
-            // crosses the current in-block address. No divider needed: it is a
-            // comparison against a constant.
-            assign same_kb = (addr_idx >= j);
-            assign bidx    = same_kb ? buf_idx : buf_prv;
-            // (addr_idx - j) mod K_BLOCK falls out of KW-bit arithmetic, so
-            // this one expression covers both cases -- no conditional add.
-            assign addr    = addr_idx - j;
+                // Out of range in either direction: before the first index, or
+                // past the last one (gi >= N_KB*K_BLOCK). Both must emit zero,
+                // not read an unloaded buffer.
+                assign neg     = (gk < j) || ((gk - j) >= N_KB * K_BLOCK);
+                // gi = gk - j sits in the previous k-block exactly when the
+                // skew j crosses the current in-block address.
+                assign same_kb = (addr_idx >= j);
+                assign bidx    = same_kb ? buf_idx : buf_prv;
+                assign addr    = addr_idx - j;
 
-            assign a_val = (bidx == 2'd0) ? a_m0[j * K_BLOCK + addr] :
-                           (bidx == 2'd1) ? a_m1[j * K_BLOCK + addr] :
-                                            a_m2[j * K_BLOCK + addr];
-            assign b_val = (bidx == 2'd0) ? b_m0[j * K_BLOCK + addr] :
-                           (bidx == 2'd1) ? b_m1[j * K_BLOCK + addr] :
-                                            b_m2[j * K_BLOCK + addr];
+                assign a_val = (bidx == 2'd0) ? a_m0[j * K_BLOCK + addr] :
+                               (bidx == 2'd1) ? a_m1[j * K_BLOCK + addr] :
+                                                a_m2[j * K_BLOCK + addr];
+                assign b_val = (bidx == 2'd0) ? b_m0[j * K_BLOCK + addr] :
+                               (bidx == 2'd1) ? b_m1[j * K_BLOCK + addr] :
+                                                b_m2[j * K_BLOCK + addr];
 
-            assign a_out_packed[8*j +: 8] = neg ? 8'sd0 : a_val;
-            assign b_out_packed[8*j +: 8] = neg ? 8'sd0 : b_val;
+                assign a_out_packed[8*j +: 8] = neg ? 8'sd0 : a_val;
+                assign b_out_packed[8*j +: 8] = neg ? 8'sd0 : b_val;
+            end
+        end else begin : G_GEMV
+            // ---- K split across segments ---------------------------------
+            // Within each k-block, segment j reads its own contiguous chunk:
+            // addr_idx runs 0..SEG-1 and row j reads addr_idx + j*SEG. No
+            // wrap and no skew -- every byte a row needs is in the SAME
+            // k-block, because the split is inside the block, not across it.
+            for (j = 0; j < S; j = j + 1) begin : G_READ
+                wire              in_seg;
+                wire [KW-1:0]     addr;
+                wire              in_range;
+                wire signed [7:0] a_val;
+                wire signed [7:0] b_val;
+
+                assign in_seg = (j < R_SPLIT);
+                assign addr   = addr_idx + j * SEG;
+
+                // Valid until the segment's own chunk has been walked. Every
+                // segment covers SEG steps per k-block, so the run is
+                // N_KB*SEG steps plus the 2S-1 tail. Testing `gk < N_KB*SEG`
+                // here is wrong for rows 1..R-1 only in that their LAST
+                // address would be one short -- but addr is bounded by
+                // addr_idx <= SEG-1 and j < R, so addr < K_BLOCK holds and the
+                // read is always in range. The tail just reads junk from the
+                // same block, which the array ignores.
+                assign in_range = in_seg && (gk < N_KB * SEG);
+
+                assign a_val = (buf_idx == 2'd0) ? a_m0[j * K_BLOCK + addr] :
+                               (buf_idx == 2'd1) ? a_m1[j * K_BLOCK + addr] :
+                                                   a_m2[j * K_BLOCK + addr];
+                assign b_val = (buf_idx == 2'd0) ? b_m0[j * K_BLOCK + addr] :
+                               (buf_idx == 2'd1) ? b_m1[j * K_BLOCK + addr] :
+                                                   b_m2[j * K_BLOCK + addr];
+
+                assign a_out_packed[8*j +: 8] = in_range ? a_val : 8'sd0;
+                assign b_out_packed[8*j +: 8] = in_range ? b_val : 8'sd0;
+            end
         end
     endgenerate
 

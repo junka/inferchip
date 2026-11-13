@@ -55,6 +55,8 @@ def main() -> int:
         params["PORT_BYTES"] = int(os.environ.get("PORT_BYTES", "64"))
     if top == "gemv_reduce":
         params["R"] = int(os.environ.get("R_SPLIT", "2"))
+    if top == "tile_sram":
+        params["R_SPLIT"] = int(os.environ.get("R_SPLIT", "1"))
     runner.build(
         sources=sources,
         hdl_toplevel=top,

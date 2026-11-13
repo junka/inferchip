@@ -1,7 +1,7 @@
 PY ?= python3
 PYTEST ?= $(PY) -m pytest
 
-.PHONY: help budget area power cycles cycles-check edge-check sram-check timing sram-audit cache chain devmem capacity tps compete soc ladder hbm4 buy dp prefill gemv synth synth-sky130 sim sim-tile sim-layer sim-reduce sim-vl sim-vl-128 sim-all json test lint clean
+.PHONY: help budget area power cycles cycles-check edge-check sram-check timing sram-audit cache chain devmem capacity tps compete soc ladder hbm4 buy dp prefill gemv synth synth-sky130 sim sim-tile sim-layer sim-reduce sim-gemv sim-vl sim-vl-128 sim-all json test lint clean
 
 help:
 	@echo "infchip — stage 0 (model + spec)"
@@ -34,6 +34,7 @@ help:
 	@echo "  make sim-tile array + SRAM feeder testbench"
 	@echo "  make sim-layer gapless multi-k reduction testbench"
 	@echo "  make sim-reduce GEMV R-way reduction (R=1/2/4)"
+	@echo "  make sim-gemv GEMV feeder K-split (R=1/2/4)"
 	@echo "  make sim-vl   Verilator C++ bench (S=8, scales to 128)"
 	@echo "  make sim-all  all RTL testbenches"
 	@echo "  make json     both reports, plus machine-readable JSON"
@@ -66,6 +67,12 @@ sim-reduce:
 	TOP=gemv_reduce TEST_MODULE=test_gemv_reduce R_SPLIT=1 $(PY) sim/run_sim.py
 	TOP=gemv_reduce TEST_MODULE=test_gemv_reduce R_SPLIT=2 $(PY) sim/run_sim.py
 	TOP=gemv_reduce TEST_MODULE=test_gemv_reduce R_SPLIT=4 $(PY) sim/run_sim.py
+
+# GEMV feeder: K split across segments. R=1 must reproduce the skew exactly.
+sim-gemv:
+	TOP=tile_sram TEST_MODULE=test_tile_sram_gemv R_SPLIT=1 ARRAY_S=8 K_BLOCK=32 N_KB=3 $(PY) sim/run_sim.py
+	TOP=tile_sram TEST_MODULE=test_tile_sram_gemv R_SPLIT=2 ARRAY_S=8 K_BLOCK=32 N_KB=3 $(PY) sim/run_sim.py
+	TOP=tile_sram TEST_MODULE=test_tile_sram_gemv R_SPLIT=4 ARRAY_S=8 K_BLOCK=32 N_KB=3 $(PY) sim/run_sim.py
 
 # Verilator C++ bench: scales to S=128, where Icarus gives up.
 sim-vl:
