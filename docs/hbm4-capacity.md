@@ -23,11 +23,17 @@ constant package footprint — denser stacks are taller, not wider.
 
 | Stack | GB/stack | 4 stacks | Bandwidth | Status |
 |---|---|---|---|---|
-| HBM4 8-high | 24 | 96 GB | 8.2 TB/s | shipping |
-| HBM4 12-high | 36 | 144 GB | 8.2 TB/s | shipping |
-| HBM4 16-high | 48 | 192 GB | 8.2 TB/s | shipping/2026–27 |
-| HBM4E 16-high | 64 | **256 GB** | 8.2 TB/s | roadmap |
-| HBM4E 20-high | 80 | **320 GB** | 8.2 TB/s | roadmap |
+| HBM4 8-high | 24 | 96 GB | 8.2 TB/s | **JEDEC, shipping** |
+| HBM4 12-high | 36 | 144 GB | 8.2 TB/s | **JEDEC, shipping** |
+| HBM4 16-high | 48 | 192 GB | 8.2 TB/s | **JEDEC, 2026–27** |
+| HBM4E 16-high | 64 | 256 GB | 8.2 TB/s | *extrapolated* |
+| HBM4E 20-high | 80 | 320 GB | 8.2 TB/s | *extrapolated* |
+
+> **The last two rows are my extrapolation, not product datasheets.** They
+> follow the 8→12→16-high and 24→32-Gbit trends. No announced HBM4E part was
+> confirmed when this was written. Everything above them is JESD270-4 and safe
+> to design against; everything at 256 GB and beyond depends on a product that
+> may not exist in that shape.
 
 **128 GB was never the ceiling — it was a choice.** 256 GB is 2× our target for
 the same 4 stacks and the same 8.2 TB/s. It costs money, not bandwidth.
@@ -81,13 +87,68 @@ the wrong lever and the answer is not in this document.
 
 ## 5. Implication for D10
 
-If the HBM path is taken, the capacity target should probably not be 128 GB:
+If the HBM path is taken, the capacity target should probably not be 128 GB —
+but the *ceiling* is 192 GB if you require a JEDEC-standardised part:
 
-- **256 GB (4 × HBM4E 64 GB)** is 2× the target, same package, same bandwidth.
-  It would hold a 400B MoE at 4 bit (200 GB) with room for KV.
-- The cost is the DRAM delta: ~$85/GB × 256 GB ≈ $21,800, against ~$10,900 at
-  128 GB. Real money, but it buys a category of model rather than a percentage.
+- **192 GB (4 × 16-high 48 GB)** is the highest capacity you can commit to
+  today. That holds a 256B MoE at 4 bit with room for KV.
+- **256 GB (4 × HBM4E 64 GB)** is 2× the target, same package, same bandwidth,
+  and would hold a 400B MoE — but it depends on an unannounced part (§6).
+- The cost of 256 GB is the DRAM delta: ~$85/GB × 256 GB ≈ $21,800, against
+  ~$10,900 at 128 GB. Real money, but it buys a category of model.
 
 The decision to make is which model class the product must serve. Once that is
 named, the stack density follows, and it does not change the package, the PHY
-count, or the bandwidth.
+count, or the bandwidth. **If that class needs more than 192 GB, the risk in
+§6 becomes the project's central risk and allocation must be secured first.**
+
+
+## 6. Risk: designing against HBM4E 20-high
+
+The honest answer to "is 20-high in production": **no, and I should not have
+presented it as if it were.** The 80 GB/stack figure is extrapolated. What
+follows is what that costs if you design to it anyway.
+
+| Severity | Risk | Consequence |
+|---|---|---|
+| **EXISTENTIAL** | **The part may never ship** | 20-high at 32 Gbit is a trend extrapolation. If vendors stop at 16-high/48 GB, the target is fictional. |
+| **EXISTENTIAL** | **Allocation, not existence** | Even if it ships, HBM4-class supply is committed years ahead to NVIDIA/AMD/Google. A startup buys it by paying in advance. |
+| **SEVERE** | **No drop-in fallback at the same capacity** | Best standardised part is 4 × 48 GB = **192 GB**. That is **−40%**. |
+| **SEVERE** | **Package frozen before silicon** | 4 × 2048-bit PHY sites is a fixed floorplan. Changing stack count after tape-out is a package respin — the most expensive item in the BOM. |
+| MODERATE | Stack yield | 20 dies per stack vs 12. KGD binning helps; product-of-yields does not forgive. |
+| MODERATE | Thermal / warpage | Taller stack in the same 11 × 11 mm keep-out, more heat per mm². |
+| LOW | JEDEC timing | The 2048-bit interface is already fixed; a density-only add is unlikely to break the PHY. |
+
+**The 40% figure is the important one.** The downside is *not zero* — the
+bandwidth is unchanged, because it comes from the 2048-bit interface, not from
+stack density. Falling back to 16-high keeps all 8.2 TB/s and costs capacity.
+
+## 7. What you can actually design against
+
+| Configuration | Capacity | Status |
+|---|---|---|
+| 4 × 24 GB | 96 GB | shipping |
+| 4 × 36 GB | 144 GB | shipping |
+| **4 × 48 GB** | **192 GB** | **JEDEC, 2026–27 — the safe ceiling** |
+| 4 × 64 GB | 256 GB | extrapolated |
+| 4 × 80 GB | 320 GB | extrapolated |
+
+**192 GB is the highest capacity with a JEDEC-standardised part.** Beyond that
+the design depends on a product that has not been announced.
+
+## 8. If you want to design to 20-high anyway
+
+That is a legitimate choice, but it should be made explicitly and hedged:
+
+1. **Do not put 256/320 GB in the product spec.** Specify 192 GB as the
+   supported configuration and treat higher capacity as a bonus if the part
+   ships. A spec that promises unannounced silicon has no fallback.
+2. **Design the PHY count for 4 stacks and no more.** That is what the die edge
+   supports anyway (§2), so the package cannot get simpler later — but it also
+   means a denser stack is a drop-in, which is exactly the hedge you want.
+3. **Get an allocation commitment, in writing, before tape-out.** This is the
+   existential risk, and it is a business task, not an engineering one. It has
+   a multi-year lead time.
+4. **Prototype against HBM4 12-high (36 GB).** Parts you can actually buy
+   today. If the design works at 144 GB it will work at 192 and at 256 — the
+   interface is identical.

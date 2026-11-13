@@ -93,3 +93,59 @@ def test_128gb_is_not_the_maximum():
     """The whole point: 128 GB is a choice, not a ceiling."""
     options = [r["total_gb"] for r in capacity_options(4)]
     assert max(options) > 2 * 128
+
+
+# --------------------------------------------------------------------------
+# Confirmed vs extrapolated -- the distinction that decides risk
+# --------------------------------------------------------------------------
+
+def test_only_jedec_configs_are_marked_confirmed():
+    """8/12/16-high at 24 Gbit are JESD270-4. HBM4E densities are not."""
+    from model.hbm4_capacity import STACKS
+    confirmed = {s.name for s in STACKS if s.confirmed}
+    assert confirmed == {"HBM4 8-high", "HBM4 12-high", "HBM4 16-high"}
+
+
+def test_extrapolated_stacks_are_labelled():
+    from model.hbm4_capacity import STACKS
+    for s in STACKS:
+        if not s.confirmed:
+            assert "UNCONFIRMED" in s.risk
+
+
+def test_safe_highest_capacity_is_192gb():
+    """The ceiling for a design that does not bet on an unannounced part."""
+    from model.hbm4_capacity import capacity_risk
+    r = capacity_risk(4)
+    assert r["fallback_gb"] == 192.0
+    assert r["fallback_part"] == "HBM4 16-high"
+
+
+def test_risk_reports_the_capacity_downside():
+    """If 20-high never ships, -40% capacity -- not zero."""
+    from model.hbm4_capacity import capacity_risk
+    r = capacity_risk(4)
+    assert r["target_gb"] == 320.0
+    assert r["capacity_loss_pct"] == pytest.approx(40.0, abs=1.0)
+
+
+def test_bandwidth_is_unaffected_by_the_fallback():
+    """The one thing that does not degrade: the 2048-bit interface."""
+    from model.hbm4_capacity import capacity_risk
+    assert capacity_risk(4)["bandwidth_unchanged"]
+
+
+def test_risk_list_covers_both_existential_items():
+    """Existence and allocation are separate failures, both fatal."""
+    from model.hbm4_capacity import capacity_risk
+    names = [n for _s, n, _w in capacity_risk(4)["risks"]]
+    assert any("never ship" in n for n in names)
+    assert any("allocation" in n for n in names)
+
+
+def test_safe_options_mark_the_extrapolated_ones():
+    from model.hbm4_capacity import safe_capacity_options
+    rows = safe_capacity_options(4)
+    extrapolated = [r for r in rows if not r["confirmed"]]
+    assert len(extrapolated) == 2
+    assert all(r["total_gb"] > 192 for r in extrapolated)

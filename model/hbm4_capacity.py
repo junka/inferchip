@@ -54,6 +54,11 @@ class HBM4Stack:
     high: int                 # dies per stack
     gbit: int                 # per-die density
     status: str
+    # Whether this is a JEDEC-standardised, vendor-announced configuration
+    # (True) or a density-trend extrapolation by the author (False). This
+    # distinction decides whether a design can target it, so it is a field
+    # rather than a comment.
+    confirmed: bool = True
 
     @property
     def gb(self) -> float:
@@ -64,13 +69,21 @@ class HBM4Stack:
         # HBM4: 2048-bit @ 8 Gbps/pin = 2.0 TB/s, independent of density.
         return 2.048
 
+    @property
+    def risk(self) -> str:
+        return "standardised" if self.confirmed else "UNCONFIRMED (extrapolated)"
+
 
 STACKS: List[HBM4Stack] = [
+    # JEDEC JESD270-4 (HBM4, finalised 2025): 2048-bit, 8/12/16-high, 24 Gbit.
     HBM4Stack("HBM4 8-high", 8, 24, "shipping"),
     HBM4Stack("HBM4 12-high", 12, 24, "shipping"),
     HBM4Stack("HBM4 16-high", 16, 24, "shipping/2026-27"),
-    HBM4Stack("HBM4E 16-high", 16, 32, "roadmap"),
-    HBM4Stack("HBM4E 20-high", 20, 32, "roadmap"),
+    # HBM4E densities: extrapolated from the 8->12->16 high trend and the
+    # 24->32 Gbit die-density trend. NO announced product was confirmed when
+    # this was written. Treat as a capability ceiling, not a purchasable part.
+    HBM4Stack("HBM4E 16-high", 16, 32, "roadmap", confirmed=False),
+    HBM4Stack("HBM4E 20-high", 20, 32, "roadmap", confirmed=False),
 ]
 
 
@@ -139,6 +152,71 @@ def two_levers(n_phys: int = 4) -> Dict[str, object]:
         "dense_gb": n_phys * dense.gb,
         "density_gain": dense.gb / base.gb,
         "extra_phys_for_2x": n_phys,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Risk: designing against HBM4E 20-high
+# ---------------------------------------------------------------------------
+
+__all__ += ["capacity_risk", "safe_capacity_options"]
+
+
+def safe_capacity_options(n_phys: int = 4) -> List[Dict[str, object]]:
+    """Capacity options split by whether the part is purchasable today.
+
+    The distinction that matters: a JEDEC-standardised configuration is a part
+    you can design against and eventually buy. An extrapolated one is a
+    capability ceiling that may never ship. Mixing them in one table invites
+    designing against a datasheet that does not exist.
+    """
+    return [{
+        "stack": s.name, "gb_per_stack": s.gb,
+        "total_gb": n_phys * s.gb, "tb_s": n_phys * s.tb_s,
+        "confirmed": s.confirmed, "status": s.status, "risk": s.risk,
+    } for s in STACKS]
+
+
+def capacity_risk(n_phys: int = 4) -> Dict[str, object]:
+    """What specifically goes wrong if 20-high never ships.
+
+    Three failures, ordered by whether they kill the project:
+
+    1. The part may not exist. 80 GB/stack is extrapolated from the
+       8->12->16-high and 24->32-Gbit trends. If vendors stop at 16-high
+       48 GB, the target is fictional.
+    2. Even if it ships, allocation decides availability. HBM4-class capacity
+       is committed to NVIDIA/AMD/Google years ahead; a startup buys it by
+       paying in advance. Existence and purchasability are different.
+    3. There is no drop-in fallback at the same capacity. Falling back to
+       16-high costs 20% of capacity; to 12-high, 44%.
+    """
+    confirmed = [s for s in STACKS if s.confirmed]
+    best_confirmed = max(confirmed, key=lambda s: s.gb)
+    dense = max(STACKS, key=lambda s: s.gb)
+    return {
+        "n_phys": n_phys,
+        "target_gb": n_phys * dense.gb,
+        "target_advertised": dense.name,
+        "fallback_gb": n_phys * best_confirmed.gb,
+        "fallback_part": best_confirmed.name,
+        "capacity_loss_pct": 100.0 * (1 - best_confirmed.gb / dense.gb),
+        "bandwidth_unchanged": True,
+        "risks": [
+            ("EXISTENTIAL", "part may never ship",
+             f"{dense.name} ({dense.gb:.0f} GB) is extrapolated, not announced"),
+            ("EXISTENTIAL", "allocation, not existence",
+             "HBM4-class supply is committed years ahead to NVIDIA/AMD/Google"),
+            ("SEVERE", "no drop-in fallback at 256-320 GB",
+             f"best standardised is {best_confirmed.name}, "
+             f"{best_confirmed.gb:.0f} GB/stack"),
+            ("SEVERE", "package and PHY frozen before silicon",
+             "a stack-count change after tape-out is a package respin"),
+            ("MODERATE", "stack yield",
+             f"{dense.high} dies per stack vs {confirmed[1].high}"),
+            ("MODERATE", "thermal and warpage",
+             "taller stack, same keep-out, more heat per mm2"),
+        ],
     }
 
 
@@ -211,7 +289,29 @@ def main() -> int:
     print("  which is a different product: reticle stitching, die-to-die links,")
     print("  and a packaging design that can carry 8+ stacks.")
 
-    print("\n-- 6. and the caveat that keeps reappearing --")
+    print("\n-- 6. risk of designing against 20-high --")
+    risk = capacity_risk(4)
+    print(f"\n  Target {risk['target_gb']:.0f} GB with {risk['target_advertised']}.")
+    print(f"  Best STANDARDISED part gives {risk['fallback_gb']:.0f} GB "
+          f"({risk['fallback_part']}).")
+    print(f"  So the downside if it never ships is "
+          f"-{risk['capacity_loss_pct']:.0f}% capacity, not zero.")
+    print(f"\n  {'severity':<12} what")
+    for sev, name, why in risk["risks"]:
+        print(f"  {sev:<12} {name}")
+        print(f"  {'':<12}   {why}")
+
+    print("\n-- 7. the parts you can actually design against --")
+    print(f"\n  {'stack':<18} {'GB/stack':>8} {'4 stacks':>9}  status")
+    for r in safe_capacity_options(4):
+        mark = "" if r["confirmed"] else "  <- extrapolated"
+        print(f"  {r['stack']:<18} {r['gb_per_stack']:>8.0f} "
+              f"{r['total_gb']:>8.0f} GB  {r['status']}{mark}")
+    print("\n  192 GB (4 x 16-high 48 GB) is the highest capacity with a")
+    print("  JEDEC-standardised part. Beyond that the design depends on a")
+    print("  product that has not been announced.")
+
+    print("\n-- 8. and the caveat that keeps reappearing --")
     print("\n  More memory does not make decode faster. At 8.2 TB/s the rate is")
     print(f"  {8.2e12 / (4.211e9 * 0.5):.0f} tok/s on a 38B MoE, and that number is")
     print("  independent of whether we hold 128 GB or 320 GB. Capacity buys")
