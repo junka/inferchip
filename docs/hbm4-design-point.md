@@ -1,0 +1,112 @@
+# The HBM4E design point — and what it flips
+
+`make dp` — `model/hbm4_design_point.py`, `tests/test_hbm4_design_point.py`.
+
+**Design point (2026-11-12): HBM4E, 4 × 64 GB = 256 GB at 8.2 TB/s**, replacing
+LPDDR5X at 512 GB/s / 128 GB.
+
+| | LPDDR5X (was) | HBM4E (now) | Delta |
+|---|---|---|---|
+| Bandwidth | 512 GB/s | **8.2 TB/s** | 16× |
+| Capacity | 128 GB | **256 GB** | 2× |
+| Latency | ~100 ns loaded | ~50 ns (on-package) | 2× better |
+| Energy | 5.0 pJ/bit | 3.0 pJ/bit | 1.7× better |
+| PHY on die | 512-bit LPDDR, 22 mm² | 4 × 2048-bit, **5.6 mm²** | smaller |
+| Package | standard BGA | **2-reticle CoWoS** | much harder |
+| DRAM cost | ~$512 | **~$23,040** | 45× |
+
+> **HBM4E is an extrapolated part**, not an announced one. See
+> `docs/hbm4-capacity.md` §6. This is a design target, and the allocation risk
+> attached to it is the project's central commercial risk.
+
+---
+
+## 1. The bottleneck moved
+
+This project's entire analysis has assumed decode is **bandwidth-bound** with
+the array 99.9% idle. At 8.2 TB/s that reverses:
+
+| | tok/s |
+|---|---|
+| DRAM ceiling (8.2 TB/s ÷ 2.106 GB/token) | **3,895** |
+| **Array ceiling, batch 1** (S=128, 28 arrays) | **974** |
+
+**HBM4E would be starved 4× at batch 1.** The memory decision is sound, but it
+exposes an array-side limit that the narrow interface had been hiding.
+
+## 2. More arrays does not fix it
+
+| Arrays | Batch | tok/s | DRAM needed |
+|---|---|---|---|
+| 28 | 1 | 974 | 2,052 GB/s |
+| 56 | 1 | 1,424 | 2,997 GB/s |
+| 112 | 1 | 1,704 | 3,589 GB/s |
+
+Decode at batch 1 is a **GEMV**: one row of a 128×128 tile, 0.8% useful.
+Splitting N across more arrays does not shorten the K-loop, so throughput
+barely moves. **The array is not short on MACs — it is short on useful rows.**
+
+## 3. What actually closes the gap
+
+| Batch | tok/s | DRAM needed |
+|---|---|---|
+| 1 | 974 | 2,052 GB/s |
+| 2 | 1,949 | 4,104 GB/s |
+| **4** | **3,898** | **8,207 GB/s** ← DRAM binds here |
+| 8 | 7,796 | 16,414 GB/s (exceeds the interface) |
+| 32 | 31,183 | 65,657 GB/s |
+
+**Batching is the lever.** At m=4 the array fills the tile and the interface is
+exactly saturated. Beyond that DRAM binds again, which is the correct
+behaviour.
+
+But batching raises **aggregate** throughput and leaves **single-stream
+latency** where it was. So it does not satisfy a per-user tok/s target.
+
+The other option is a **GEMV datapath** — batching over the N dimension inside
+one array instead of splitting it across arrays. That is an architecture
+change, not a parameter.
+
+## 4. Honest summary
+
+| | |
+|---|---|
+| Die (compute only) | 372 mm² |
+| TDP (compute) | 173 W |
+| Silicon | $146 |
+| DRAM | **$23,040** |
+| Package | 2-reticle CoWoS (not in the figures above) |
+
+**Single-stream decode at batch 1: 974 tok/s, array-bound.** The 200 tok/s
+target is still met comfortably. But **8.2 TB/s buys nothing for one user until
+the array side changes.**
+
+What HBM4E *is* good for at this design point:
+
+- **Batch throughput** — 3,895 tok/s at batch 4, and it saturates the interface
+- **Context** — 256 GB holds weights plus very long KV
+- **Prefill** — dense GEMMs use the array properly
+
+What it is **not** good for yet: single-stream decode speed.
+
+## 5. What this means for the next piece of work
+
+The memory decision is settled; the array shape is now the open question. Three
+candidates, in ascending order of effort:
+
+1. **Accept 974 tok/s** and position the product on batch throughput. Cheapest;
+   leaves the single-stream story at 200 tok/s from LPDDR-era analysis.
+2. **GEMV datapath** — restructure the array to batch over N within one tile,
+   so one user's decode fills the array. This is the natural fix for the
+   problem the memory decision exposed.
+3. **Bigger tiles with m-blocking** — prefill-style blocking applied to decode,
+   at the cost of latency.
+
+Which one is right depends on what the product's single-stream claim needs to
+be. That is the next decision, and it is now the *only* thing standing between
+this design and B300-class decode throughput.
+
+> **Why this was invisible before:** at 512 GB/s, DRAM capped decode at 243
+> tok/s and the array could have done 974. The array looked like it had 4× of
+> headroom because it had never been asked to go faster. Raising the interface
+> 16× is what made the existing limit visible.

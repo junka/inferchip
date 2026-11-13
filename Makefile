@@ -1,7 +1,7 @@
 PY ?= python3
 PYTEST ?= $(PY) -m pytest
 
-.PHONY: help budget area power cycles cycles-check edge-check sram-check timing sram-audit cache chain devmem capacity tps compete soc ladder hbm4 buy synth synth-sky130 sim sim-tile sim-layer sim-vl sim-vl-128 sim-all json test lint clean
+.PHONY: help budget area power cycles cycles-check edge-check sram-check timing sram-audit cache chain devmem capacity tps compete soc ladder hbm4 buy dp synth synth-sky130 sim sim-tile sim-layer sim-vl sim-vl-128 sim-all json test lint clean
 
 help:
 	@echo "infchip — stage 0 (model + spec)"
@@ -25,6 +25,7 @@ help:
 	@echo "  make ladder   memory technologies: is anything faster than HBM?"
 	@echo "  make hbm4     HBM4 capacity: stack density vs PHY count"
 	@echo "  make buy      buy vs build: what is yours in an HBM package"
+	@echo "  make dp       HBM4E design point: what the memory decision flips"
 	@echo "  make synth    Yosys synthesis: cell counts, MAC-area check"
 	@echo "  make synth-sky130  same, with real Sky130 cell areas"
 	@echo "  make sim      systolic-array RTL testbench (S=8)"
@@ -133,6 +134,10 @@ hbm4:
 # Where the IP boundary falls: you tape out one die, and licence the PHY.
 buy:
 	$(PY) -m model.buy_or_build
+
+# The HBM4E design point and its consequence: decode stops being DRAM-bound.
+dp:
+	$(PY) -m model.hbm4_design_point
 
 # Yosys synthesis: generic cell/transistor counts for a PE and small arrays.
 # Gives an independent estimate of area_power.mac_um2 (the largest cost term).

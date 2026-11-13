@@ -1,0 +1,202 @@
+"""What the HBM4E design point changes: the bottleneck moves back to compute.
+
+Design point (decided 2026-11-12): HBM4E, 4 stacks x 64 GB = 256 GB at
+8.2 TB/s, replacing LPDDR5X at 512 GB/s / 128 GB.
+
+That is a 16x bandwidth and 2x capacity jump, and it invalidates a conclusion
+this project has been built on since the first roofline: **at 512 GB/s decode
+was bandwidth-bound and the array was 99.9% idle.** At 8.2 TB/s the arithmetic
+reverses -- the array becomes the limit long before memory does.
+
+    DRAM ceiling at 4 bit    8.2 TB/s / 2.106 GB per token = 3,895 tok/s
+    array ceiling at batch 1 (S=128, 28 arrays)            =   974 tok/s
+
+So HBM4E would be starved by 4x unless the array side changes too. Worse, the
+obvious fix -- more arrays -- does not work at batch 1: decode is a GEMV, one
+row of a 128x128 tile, so adding arrays splits N without shortening the K-loop.
+The fixes are batching (m>1 fills the tile) or a dedicated GEMV datapath, both
+of which are architecture changes rather than parameter changes.
+
+This module is the record of that consequence. It is the kind of thing that
+must be surfaced when a decision is taken, not discovered a year later when the
+first benchmark shows a third of the expected throughput.
+
+Run:  python3 -m model.hbm4_design_point
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Dict, List
+
+from .area_power import ChipConfig, area_estimate, cost_estimate, tdp_estimate
+from .cycles import ArrayConfig, TileConfig, model_layer
+from .workload import build_moe_llm
+
+__all__ = [
+    "HBM4E",
+    "decode_ceiling",
+    "array_ceiling",
+    "bottleneck",
+    "design_point_summary",
+    "GB",
+]
+
+GB = 1e9
+
+# The decided design point.
+HBM4E = {
+    "name": "HBM4E 4 x 64 GB",
+    "capacity_gb": 256.0,
+    "bandwidth_tbs": 8.2,
+    "stacks": 4,
+    "stack_gb": 64.0,
+    "pj_per_bit": 3.0,
+    "usd": 4 * 64 * 90.0,          # 64 GB x 4 stacks at ~$90/GB
+    "confirmed": False,            # extrapolated part -- see docs/hbm4-capacity.md
+}
+
+
+def decode_ceiling(weight_bits: float = 4.0,
+                   bandwidth_tbs: float = HBM4E["bandwidth_tbs"]) -> float:
+    """Tokens/s if DRAM were the only limit."""
+    llm = build_moe_llm()
+    bytes_per_token = llm.active_params() * weight_bits / 8.0
+    return bandwidth_tbs * 1e12 / bytes_per_token
+
+
+def array_ceiling(batch: int = 1, n_arrays: int = 28, side: int = 128,
+                  k_block: int = 256, clock_ghz: float = 1.5) -> float:
+    """Tokens/s if the array were the only limit, over all decode GEMMs."""
+    llm = build_moe_llm()
+    total = 0.0
+    for layer in llm.decode_layers():
+        if layer.flops <= 0:
+            continue
+        r = model_layer(layer.name, batch, layer.k, layer.n,
+                        ArrayConfig(side=side, clock_ghz=clock_ghz),
+                        TileConfig(k_block=k_block), n_arrays)
+        total += r.cycles.compute_cycles
+    if total <= 0:
+        return 0.0
+    # cycles are for `batch` tokens together
+    return batch * clock_ghz * 1e9 / total
+
+
+def bottleneck(batch: int = 1, n_arrays: int = 28) -> Dict[str, object]:
+    """Which side binds, and by how much -- the thing the decision changed."""
+    dram = decode_ceiling()
+    arr = array_ceiling(batch=batch, n_arrays=n_arrays)
+    return {
+        "batch": batch, "n_arrays": n_arrays,
+        "dram_tps": dram, "array_tps": arr,
+        "binding": "DRAM" if dram < arr else "array",
+        "starved_by": max(1.0, arr / dram) if dram < arr else 1.0,
+        "achievable": min(dram, arr),
+    }
+
+
+def design_point_summary() -> Dict[str, object]:
+    """Area, power, cost at the HBM4E design point, with the caveats attached.
+
+    Area and power are computed from the COMPUTE side only. `area_power.py`
+    models an LPDDR PHY sized from bandwidth, which at 8.2 TB/s would give 121
+    channels and a nonsense die -- HBM's PHY is four 2048-bit interfaces on the
+    die edge (5.6 mm2 total) plus an interposer that is *not* part of the die.
+    So the config here keeps the LPDDR-shaped fields at their default and the
+    HBM memory is accounted separately.
+    """
+    # peak_tops and sram_mb drive the die; DRAM fields are not used because the
+    # HBM PHY and package are outside this model (see docstring).
+    cfg = ChipConfig()
+    a = area_estimate(cfg)
+    t = tdp_estimate(cfg, a.die_mm2_padded)
+    c = cost_estimate(cfg, a.die_mm2_padded)
+    b1 = bottleneck(batch=1)
+    b8 = bottleneck(batch=8)
+    b4 = bottleneck(batch=4)
+    return {
+        "die_mm2": a.die_mm2_padded, "tdp_w": t["tdp_w"],
+        "silicon_usd": c.silicon_usd,
+        "dram_usd": HBM4E["usd"],
+        "package_note": "2-reticle CoWoS, not included in silicon_usd",
+        "batch1": b1, "batch4": b4, "batch8": b8,
+    }
+
+
+def main() -> int:
+    llm = build_moe_llm()
+    act = llm.active_params()
+    print("=" * 80)
+    print("HBM4E design point: what the memory decision changes")
+    print("=" * 80)
+
+    print(f"\n  {HBM4E['name']}: {HBM4E['capacity_gb']:.0f} GB at "
+          f"{HBM4E['bandwidth_tbs']:.1f} TB/s")
+    print(f"  replacing LPDDR5X 128 GB at 512 GB/s")
+    print(f"  DRAM cost ~${HBM4E['usd']:,.0f}")
+    if not HBM4E["confirmed"]:
+        print(f"  NOTE: HBM4E is extrapolated, not an announced part -- see")
+        print(f"        docs/hbm4-capacity.md §6. This is a design target.")
+
+    print("\n-- 1. the ceiling moved --")
+    dram = decode_ceiling()
+    arr1 = array_ceiling(batch=1)
+    print(f"\n  active params @4 bit     {act * 0.5 / GB:.3f} GB/token")
+    print(f"  DRAM ceiling             {dram:>6.0f} tok/s")
+    print(f"  array ceiling, batch 1   {arr1:>6.0f} tok/s")
+    print(f"\n  At 512 GB/s the DRAM ceiling was 243 tok/s and the array was")
+    print(f"  99.9% idle. At 8.2 TB/s the array binds first -- by "
+          f"{arr1 / dram:.0f}x in the wrong")
+    print(f"  direction: HBM4E would be starved at batch 1.")
+
+    print("\n-- 2. why more arrays does not fix it --")
+    print(f"\n  {'arrays':>7} {'batch':>6} {'tok/s':>7} {'DRAM needed':>12}")
+    for na in (28, 56, 112):
+        for b in (1,):
+            arr = array_ceiling(batch=b, n_arrays=na)
+            need = arr * act * 0.5 / GB
+            print(f"  {na:>7} {b:>6} {arr:>7.0f} {need:>9.0f} GB/s")
+    print("\n  Decode at batch 1 is a GEMV: one row of a 128x128 tile, 0.8%")
+    print("  useful. Splitting N across more arrays does not shorten the")
+    print("  K-loop, so throughput barely moves. The array is not short on")
+    print("  MACs -- it is short on useful rows.")
+
+    print("\n-- 3. what actually closes the gap --")
+    print(f"\n  {'batch':>6} {'tok/s':>7} {'DRAM needed':>12}")
+    for b in (1, 2, 4, 8, 16, 32):
+        arr = array_ceiling(batch=b)
+        need = arr * act * 0.5 / GB
+        print(f"  {b:>6} {arr:>7.0f} {need:>9.0f} GB/s")
+    print("\n  Batching fills the tile and is the real lever -- at m=128 a tile")
+    print("  is fully used and the same array does 128x the work. But batching")
+    print("  raises aggregate throughput and leaves single-stream latency")
+    print("  where it was, so it does not satisfy a per-user tok/s target.")
+    print("\n  The other option is a GEMV datapath: batching over the N")
+    print("  dimension inside one array instead of splitting it across arrays.")
+    print("  That is an architecture change, not a parameter.")
+
+    print("\n-- 4. the honest summary --")
+    s = design_point_summary()
+    print(f"\n  die (compute only)   {s['die_mm2']:.0f} mm2")
+    print(f"  TDP                  {s['tdp_w']:.0f} W (compute; HBM in the package adds more)")
+    print(f"  silicon              ${s['silicon_usd']:.0f}")
+    print(f"  DRAM                 ${s['dram_usd']:,.0f}")
+    print(f"  package              {s['package_note']}")
+    print(f"\n  Single-stream decode at batch 1: {s['batch1']['achievable']:.0f} tok/s,")
+    print(f"  array-bound, not DRAM-bound. The 200 tok/s target is still met --")
+    print(f"  comfortably -- but 8.2 TB/s buys nothing for one user until the")
+    print(f"  array side changes.")
+    print(f"\n  What HBM4E is actually good for at this design point:")
+    print(f"    - batch throughput: {s['batch4']['achievable']:.0f} tok/s at batch 4,")
+    print(f"      {s['batch8']['achievable']:.0f} at batch 8 (DRAM then binds, as it should)")
+    print(f"    - context: {HBM4E['capacity_gb']:.0f} GB holds weights + long KV")
+    print(f"    - prefill: dense GEMMs use the array properly")
+    print(f"\n  What it is NOT good for yet: single-stream decode speed. That is")
+    print(f"  an array-shape problem, and it was invisible while the interface")
+    print(f"  was 512 GB/s because DRAM bound everything anyway.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

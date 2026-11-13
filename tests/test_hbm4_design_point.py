@@ -1,0 +1,90 @@
+"""Tests for the HBM4E design point and its consequence.
+
+The finding to pin: moving to 8.2 TB/s flips the decode bottleneck from DRAM
+to the array, and more arrays does not fix it at batch 1.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from model.hbm4_design_point import (
+    HBM4E, array_ceiling, bottleneck, decode_ceiling, design_point_summary,
+)
+
+
+def test_design_point_is_the_decided_one():
+    assert HBM4E["capacity_gb"] == 256.0
+    assert HBM4E["bandwidth_tbs"] == 8.2
+    assert HBM4E["stacks"] == 4
+
+
+def test_hbm4e_is_marked_unconfirmed():
+    """It is an extrapolated part; the design target should say so."""
+    assert not HBM4E["confirmed"]
+
+
+def test_dram_ceiling_is_about_3900_tps():
+    assert decode_ceiling() == pytest.approx(3895, rel=0.03)
+
+
+def test_dram_ceiling_scales_with_bandwidth():
+    a = decode_ceiling(bandwidth_tbs=8.2)
+    b = decode_ceiling(bandwidth_tbs=4.1)
+    assert a == pytest.approx(2 * b)
+
+
+def test_array_ceiling_at_batch1_is_about_970():
+    """The array, not DRAM, is the limit at batch 1."""
+    assert array_ceiling(batch=1) == pytest.approx(974, rel=0.05)
+
+
+def test_array_binds_not_dram():
+    """The consequence of the memory decision, as an assertion."""
+    b = bottleneck(batch=1)
+    assert b["binding"] == "array"
+    assert b["achievable"] == pytest.approx(b["array_tps"])
+
+
+def test_dram_was_the_constraint_at_512_gbs():
+    """Sanity on the flip: at 512 GB/s the array could have kept up 4x over."""
+    assert decode_ceiling(bandwidth_tbs=0.512) == pytest.approx(243, rel=0.05)
+    # 974 array tok/s vs 243 DRAM tok/s -> DRAM bound, array 4x idle
+    assert array_ceiling(batch=1) > 3 * decode_ceiling(bandwidth_tbs=0.512)
+
+
+def test_more_arrays_barely_helps_at_batch1():
+    """GEMV: adding arrays splits N without shortening the K-loop."""
+    one = array_ceiling(batch=1, n_arrays=28)
+    more = array_ceiling(batch=1, n_arrays=112)
+    assert more < 2 * one, (
+        "if 4x the arrays gave 4x throughput, the GEMV argument is wrong")
+
+
+def test_batching_scales_until_dram_binds():
+    """The real lever, and where it stops working."""
+    b1 = array_ceiling(batch=1)
+    b4 = array_ceiling(batch=4)
+    assert b4 == pytest.approx(4 * b1, rel=0.05)
+    # At batch 4 the array would need ~8.2 TB/s -- exactly the interface.
+    assert bottleneck(batch=4)["dram_tps"] < array_ceiling(batch=4) * 1.1
+
+
+def test_achievable_never_exceeds_either_ceiling():
+    for b in (1, 4, 8):
+        r = bottleneck(batch=b)
+        assert r["achievable"] <= r["dram_tps"] + 1
+        assert r["achievable"] <= r["array_tps"] + 1
+
+
+def test_design_point_summary_is_sane():
+    """Die is the compute die; HBM DRAM and package are accounted separately."""
+    s = design_point_summary()
+    assert 300 < s["die_mm2"] < 450, "die should be the compute die, not LPDDR-PHY-inflated"
+    assert s["tdp_w"] < 300
+    assert s["dram_usd"] > 20000
+
+
+def test_200_tps_target_still_met():
+    """The decision does not threaten the throughput target."""
+    assert bottleneck(batch=1)["achievable"] > 200
