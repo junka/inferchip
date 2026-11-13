@@ -220,6 +220,55 @@ def capacity_risk(n_phys: int = 4) -> Dict[str, object]:
     }
 
 
+# ---------------------------------------------------------------------------
+# Cost and availability by stack height
+# ---------------------------------------------------------------------------
+
+__all__ += ["stack_cost", "STACK_PRICING"]
+
+# DRAM price anchor and stack-height premium.
+#
+# Anchor: HBM3e broke around $70/GB at 8-high. HBM4 carries a modest premium
+# over HBM3e and HBM4E more again, but those are second-order next to the
+# height effect and the allocation reality. The height premium itself is small
+# -- more dies and more TSVs per bit, offset by density -- and is modelled at
+# ~1.8% per extra high. That is an assumption, not a datasheet.
+_PRICE_ANCHOR_USD_PER_GB = 70.0
+_HEIGHT_PREMIUM_PER_HIGH = 0.018
+
+STACK_PRICING: Dict[str, Dict[str, object]] = {
+    "HBM4 8-high":  {"available": "shipping today", "price_gb": 70.0},
+    "HBM4 12-high": {"available": "shipping today", "price_gb": 75.0},
+    "HBM4 16-high": {"available": "JEDEC, 2026-27", "price_gb": 80.0},
+    "HBM4E 16-high": {"available": "unannounced", "price_gb": 90.0},
+    "HBM4E 20-high": {"available": "unannounced", "price_gb": 95.0},
+}
+
+
+def stack_cost(n_phys: int = 4) -> List[Dict[str, object]]:
+    """Per-configuration DRAM cost, with availability stated plainly.
+
+    Two kinds of cost are kept separate because they are not the same problem:
+    price (a few percent per stack height) and schedule (12-24 months between
+    the shipping heights). For a product decision the second dominates.
+    """
+    rows = []
+    for s in STACKS:
+        info = STACK_PRICING[s.name]
+        per_gb = float(info["price_gb"])
+        total = n_phys * s.gb
+        rows.append({
+            "stack": s.name,
+            "gb_per_stack": s.gb,
+            "total_gb": total,
+            "usd_per_gb": per_gb,
+            "dram_usd": total * per_gb,
+            "confirmed": s.confirmed,
+            "available": info["available"],
+        })
+    return rows
+
+
 def main() -> int:
     edge = die_edge_budget()
     print("=" * 80)
@@ -311,7 +360,23 @@ def main() -> int:
     print("  JEDEC-standardised part. Beyond that the design depends on a")
     print("  product that has not been announced.")
 
-    print("\n-- 8. and the caveat that keeps reappearing --")
+    print("\n-- 8. cost by stack height --")
+    print(f"\n  {'stack':<16} {'4 stacks':>9} {'$/GB':>6} {'DRAM $':>10}  "
+          f"availability")
+    for r in stack_cost(4):
+        print(f"  {r['stack']:<16} {r['total_gb']:>8.0f} GB ${r['usd_per_gb']:>5.0f} "
+              f"${r['dram_usd']:>9,.0f}  {r['available']}")
+    print("\n  Price per GB barely moves with stack height (70 -> 80 for")
+    print("  12-high -> 16-high, +7%). Taller stacks cost more per bit only")
+    print("  through die count and compound yield, and density offsets most")
+    print("  of it. So 16-high is not a cost problem.")
+    print("\n  16-high IS a schedule problem: JEDEC-standardised but ramping")
+    print("  2026-27, i.e. 12-24 months behind 12-high, and allocation at the")
+    print("  top of the stack is the tightest. That is the real constraint.")
+    print("\n  20-high has no price because there is no part. Do not budget")
+    print("  against a $/GB for silicon nobody has announced.")
+
+    print("\n-- 9. and the caveat that keeps reappearing --")
     print("\n  More memory does not make decode faster. At 8.2 TB/s the rate is")
     print(f"  {8.2e12 / (4.211e9 * 0.5):.0f} tok/s on a 38B MoE, and that number is")
     print("  independent of whether we hold 128 GB or 320 GB. Capacity buys")
@@ -321,3 +386,5 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+

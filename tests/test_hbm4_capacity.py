@@ -149,3 +149,60 @@ def test_safe_options_mark_the_extrapolated_ones():
     extrapolated = [r for r in rows if not r["confirmed"]]
     assert len(extrapolated) == 2
     assert all(r["total_gb"] > 192 for r in extrapolated)
+
+
+# --------------------------------------------------------------------------
+# Cost and availability by stack height
+# --------------------------------------------------------------------------
+
+def test_stack_cost_covers_every_configuration():
+    from model.hbm4_capacity import STACKS, stack_cost
+    assert len(stack_cost(4)) == len(STACKS)
+
+
+def test_price_per_gb_barely_moves_with_height():
+    """12-high -> 16-high is ~7% per GB, not a step.
+
+    Taller stacks cost more per bit only through die count and compound yield,
+    and density offsets most of it. This is why 16-high is a schedule problem,
+    not a cost problem.
+    """
+    from model.hbm4_capacity import stack_cost
+    rows = {r["stack"]: r for r in stack_cost(4)}
+    ratio = rows["HBM4 16-high"]["usd_per_gb"] / rows["HBM4 12-high"]["usd_per_gb"]
+    assert 1.03 < ratio < 1.12
+
+
+def test_capacity_rises_faster_than_price():
+    """12-high -> 16-high: +33% capacity for +42% cost, i.e. +7% per GB."""
+    from model.hbm4_capacity import stack_cost
+    rows = {r["stack"]: r for r in stack_cost(4)}
+    cap_gain = rows["HBM4 16-high"]["total_gb"] / rows["HBM4 12-high"]["total_gb"]
+    usd_gain = rows["HBM4 16-high"]["dram_usd"] / rows["HBM4 12-high"]["dram_usd"]
+    assert cap_gain == pytest.approx(192 / 144)
+    assert usd_gain > cap_gain, "cost per GB should rise slightly"
+
+
+def test_16_high_is_marked_confirmed_and_dated():
+    """The distinction the user needed: 16-high exists, 20-high does not."""
+    from model.hbm4_capacity import stack_cost
+    rows = {r["stack"]: r for r in stack_cost(4)}
+    assert rows["HBM4 16-high"]["confirmed"]
+    assert "2026" in rows["HBM4 16-high"]["available"]
+    assert not rows["HBM4E 20-high"]["confirmed"]
+    assert rows["HBM4E 20-high"]["available"] == "unannounced"
+
+
+def test_16_high_gives_192gb_in_four_stacks():
+    """The safe ceiling, and it holds a 256B MoE at 4 bit (128 GB)."""
+    from model.hbm4_capacity import stack_cost
+    rows = {r["stack"]: r for r in stack_cost(4)}
+    assert rows["HBM4 16-high"]["total_gb"] == 192.0
+    assert 256 * 0.5 <= 192.0
+
+
+def test_dram_cost_is_the_dominant_term():
+    """At $15k for 192 GB, DRAM dwarfs the ~$146 die and ~$200 package."""
+    from model.hbm4_capacity import stack_cost
+    rows = {r["stack"]: r for r in stack_cost(4)}
+    assert rows["HBM4 16-high"]["dram_usd"] > 50 * 146

@@ -123,6 +123,32 @@ follows is what that costs if you design to it anyway.
 bandwidth is unchanged, because it comes from the 2048-bit interface, not from
 stack density. Falling back to 16-high keeps all 8.2 TB/s and costs capacity.
 
+## 6a. Cost and availability by stack height
+
+| Stack | 4 stacks | $/GB | DRAM $ | Availability |
+|---|---|---|---|---|
+| HBM4 8-high | 96 GB | $70 | $6,720 | shipping today |
+| HBM4 12-high | 144 GB | $75 | $10,800 | shipping today |
+| **HBM4 16-high** | **192 GB** | **$80** | **$15,360** | **JEDEC, 2026–27** |
+| HBM4E 16-high | 256 GB | $90 | $23,040 | unannounced |
+| HBM4E 20-high | 320 GB | $95 | $30,400 | unannounced |
+
+**Price barely moves with stack height** — $70 → $80 per GB from 12-high to
+16-high is +7%. Taller stacks cost more per bit only through die count and
+compound yield, and density offsets most of it. **16-high is not a cost
+problem.**
+
+> The $/GB figures are anchored on HBM3e at ~$70/GB with a modest height
+> premium. They are estimates for planning, not quotes.
+
+**16-high is a schedule problem.** It is JEDEC-standardised (JESD270-4 covers
+8/12/16-high at 24 Gbit) but ramps **2026–27**, 12–24 months behind 12-high,
+and allocation at the top of the stack height is the tightest. That is the real
+constraint.
+
+**20-high has no price because there is no part.** Do not budget against a
+$/GB for silicon nobody has announced.
+
 ## 7. What you can actually design against
 
 | Configuration | Capacity | Status |
