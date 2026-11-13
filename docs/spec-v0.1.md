@@ -698,6 +698,7 @@ Track decisions here with dates. Unresolved items are ranked by cost.
 | D7 | Which open RISC-V core | open | software team |
 | D8 | ~~Device DRAM 24 GB is short~~ — **RESOLVED 2026-11-12: 128 GB.** Largest capacity the existing 4-channel/256-bit interface holds, so no new pins. See `docs/capacity-plan.md` | **closed** | — |
 | D9 | Host link: PCIe Gen5 x8 vs x16/Gen6. Faster links only shorten a once-per-boot load; see `docs/chain.md` §5 | open, low urgency | host interface, IP licence |
+| D10 | **Memory type fork: LPDDR5X 512 GB/s (243 tok/s, ~$512 DRAM) vs HBM3e 6 stacks (3420 tok/s, ~$9,600 DRAM, ~1.2 reticles).** $/tok/s is roughly a wash; the choice is market segment. See `docs/competitive.md` | **open, blocks the package and DRAM contract** | product positioning, 2.5D capability |
 
 ---
 

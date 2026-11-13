@@ -1,7 +1,7 @@
 PY ?= python3
 PYTEST ?= $(PY) -m pytest
 
-.PHONY: help budget area power cycles cycles-check edge-check sram-check timing sram-audit cache chain devmem capacity tps synth synth-sky130 sim sim-tile sim-layer sim-vl sim-vl-128 sim-all json test lint clean
+.PHONY: help budget area power cycles cycles-check edge-check sram-check timing sram-audit cache chain devmem capacity tps compete synth synth-sky130 sim sim-tile sim-layer sim-vl sim-vl-128 sim-all json test lint clean
 
 help:
 	@echo "infchip — stage 0 (model + spec)"
@@ -20,6 +20,7 @@ help:
 	@echo "  make devmem   device DRAM scaling: what 1 TB would cost"
 	@echo "  make capacity the 128 GB decision: what it does and does not buy"
 	@echo "  make tps      single-stream 200 tok/s: routes and costs"
+	@echo "  make compete  position vs B300: differentiate or approach?"
 	@echo "  make synth    Yosys synthesis: cell counts, MAC-area check"
 	@echo "  make synth-sky130  same, with real Sky130 cell areas"
 	@echo "  make sim      systolic-array RTL testbench (S=8)"
@@ -106,6 +107,10 @@ capacity:
 # amplifies nothing, so this is a DRAM-interface question, not a MAC one.
 tps:
 	$(PY) -m model.throughput_target
+
+# Where this design stands against GB300/B300. Same model, both parts.
+compete:
+	$(PY) -m model.competitive
 
 # Yosys synthesis: generic cell/transistor counts for a PE and small arrays.
 # Gives an independent estimate of area_power.mac_um2 (the largest cost term).
