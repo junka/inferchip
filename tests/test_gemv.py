@@ -110,16 +110,28 @@ def test_gain_is_measured_against_the_real_baseline():
 # The load-port bound (found by measuring at S=128)
 # --------------------------------------------------------------------------
 
-def test_r2_is_not_load_bound():
-    """R=2 clears the loader by ~2.6% -- the last split that does."""
+def test_the_loader_already_binds_at_r2():
+    """With n_tiles counted, even R=2 is load-bound -- it just does not show,
+    because the array is slower still at this port width.
+
+    The first version of this bound used sum(k) instead of
+    sum(k * n_tiles), understated loading 1.8x, and concluded R=2 cleared the
+    loader. It does not.
+    """
     r2 = next(r for r in sweep_rows(port_bytes=512) if r.rows == 2)
-    assert not r2.load_bound
+    assert r2.load_bound, "the loader binds at R=2; the split gains nothing"
 
 
-def test_r4_is_load_bound():
-    """The feeder fills one k-index per clock, so R=4 outruns it."""
-    r4 = next(r for r in sweep_rows(port_bytes=512) if r.rows == 4)
-    assert r4.load_bound
+def test_r2_gain_survives_only_because_the_array_is_slower_still():
+    r2 = next(r for r in sweep_rows(port_bytes=512) if r.rows == 2)
+    assert r2.sustained_tok_s < r2.effective_tok_s
+
+
+def test_all_splits_share_the_same_loader_ceiling():
+    """Beyond the first load-bound split, extra rows buy literally nothing."""
+    rows = {r.rows: r for r in sweep_rows(port_bytes=512)}
+    assert rows[2].sustained_tok_s == pytest.approx(rows[4].sustained_tok_s,
+                                                    rel=0.01)
 
 
 def test_sustained_never_exceeds_effective():

@@ -269,14 +269,20 @@ per cycle. Loading all of K therefore takes `K` cycles regardless of R:
 
 **So the split's gain stops where compute crosses the loader.**
 
-| R | compute | bound by | sustained tok/s | gain |
+| R | compute | load | bound by | sustained tok/s |
 |---|---|---|---|---|
-| 1 | 1,484,629 | compute | 1,010 | 1.85× |
-| **2** | **797,184** | **compute** (by 2.6%) | **1,882** | **3.44×** |
-| 4 | 453,675 | **loader** | 1,931 | 3.54× |
+| 1 | 1,484,629 | 1,375,744 | compute | 1,010 |
+| 2 | 797,184 | 1,375,744 | **loader** | **1,090** |
+| 4 | 453,675 | 1,375,744 | **loader** | **1,090** |
 
-R=2 clears the loader by only 20,000 cycles — 2.6%. R=4 does not, and no
-amount of extra rows or port width helps unless the **load** side widens too.
+> **A correction, and it matters.** The first version of this bound used
+> `sum(layer.k)` and concluded R=2 cleared the loader by 2.6%. That was wrong
+> by 1.8×: **each output tile re-reads its whole K**, so the loader's real cost
+> is `sum(k × n_tiles)` = 1,375,744 cycles. Counted properly, **even R=2 is
+> load-bound**, and R=2 and R=4 land on the same 1,090 tok/s ceiling.
+>
+> R=2's 3.44× array speedup is real but *unreachable*: the loader caps it at
+> 1,090. All the extra rows buy nothing until the load path widens.
 
 ### What R=4 would need
 

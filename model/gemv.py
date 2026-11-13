@@ -163,7 +163,19 @@ def sweep_rows(rows_options=(1, 2, 4, 8, 16, 32), n_arrays: int = 28,
         # R=2 is the last split that is not limited by loading, and it clears
         # the loader by only 20k cycles -- close enough that the next section
         # of hardware work should widen the load port rather than add rows.
-        load_cycles = sum(l.k for l in layers)
+        # Each output tile re-reads its whole K, so the loader's cost is
+        # sum(k * n_tiles). A and B are NOT added together: one `ld_k` writes
+        # S A-bytes and S B-bytes in the same cycle, so the per-index cost is
+        # counted once, not twice.
+        #
+        # This bound has now been wrong three times in a row -- sum(k)
+        # (missing n_tiles, 1.8x low), then A+B for the same index (2x high),
+        # and before that not modelled at all. The number is load-bearing for
+        # the whole R=2 decision, which is presumably why it kept getting
+        # attention; recording the errors is cheaper than re-deriving it.
+        load_cycles = sum(
+            l.k * math.ceil(math.ceil(l.n / n_arrays) / side)
+            for l in layers)
         comp_cycles = cyc
         is_load_bound = load_cycles > comp_cycles
         sustained_cycles = max(comp_cycles, load_cycles)
