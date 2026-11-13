@@ -34,7 +34,14 @@ module array_layer #(
     // about frequency must be able to set these; leaving them unexposed made
     // the block un-configurable from above.
     parameter int DEMAND_BYTES = 0,
-    parameter int PORT_BYTES   = 64
+    parameter int PORT_BYTES   = 64,
+    // GEMV mode: split K across the first R rows of the array and reduce them.
+    //
+    // At batch 1 an S x S tile computes one useful row, so 127 of 128 rows are
+    // idle. Splitting K uses them, and the output tile becomes 1 x S instead of
+    // S x S. With R_SPLIT=1 this block is byte-identical to before: the drain
+    // interface below keeps its full S-row shape.
+    parameter int R_SPLIT      = 1
 ) (
     input  wire                        clk,
     input  wire                        rst_n,
@@ -57,7 +64,7 @@ module array_layer #(
     input  wire                        drain,
     output wire                        drain_busy,
     output wire                        drain_valid,
-    output reg  [7:0]                  drain_row,
+    output wire [7:0]                  drain_row,
     output wire signed [W_ACC*S-1:0]   drain_data,
     output wire                        drain_done,
 
@@ -66,13 +73,15 @@ module array_layer #(
 
     wire                  en;
     wire                  step_en;
-    wire signed [8*S-1:0] a_pack, b_pack;
+    wire signed [8*S-1:0]          a_pack;
+    wire signed [8*S*R_SPLIT-1:0]  b_pack;
     wire [15:0]           t_cycle;
     wire [1:0]            run_buf;
     wire [7:0]            run_kb;
 
     tile_sram #(.S(S), .K_BLOCK(K_BLOCK), .N_KB(N_KB), .N_BUF(3), .AW(AW),
-                .DEMAND_BYTES(DEMAND_BYTES), .PORT_BYTES(PORT_BYTES)) u_feed (
+                .DEMAND_BYTES(DEMAND_BYTES), .PORT_BYTES(PORT_BYTES),
+                .R_SPLIT(R_SPLIT)) u_feed (
         .clk         (clk),
         .rst_n       (rst_n),
         .ld_en       (ld_en),
@@ -97,7 +106,7 @@ module array_layer #(
     // accumulating into the same 32-bit accumulators.
     wire clear_w = (t_cycle == 16'd0) && busy;
 
-    sys_array #(.S(S), .W_ACC(W_ACC)) u_array (
+    sys_array #(.S(S), .W_ACC(W_ACC), .R_SPLIT(R_SPLIT)) u_array (
         .clk          (clk),
         .rst_n        (rst_n),
         .clear        (clear_w),
@@ -113,17 +122,74 @@ module array_layer #(
     assign en = step_en;
 
     // ---- drain ------------------------------------------------------------
-    acc_drain #(.S(S), .W_ACC(W_ACC)) u_drain (
-        .clk         (clk),
-        .rst_n       (rst_n),
-        .acc_packed  (acc_packed),
-        .drain       (drain),
-        .drain_busy  (drain_busy),
-        .drain_row   (drain_row),
-        .drain_data  (drain_data),
-        .drain_valid (drain_valid),
-        .drain_done  (drain_done)
-    );
+    // GEMM (R_SPLIT=1): S rows, unchanged.
+    // GEMV (R_SPLIT>1): the output tile is 1 x S. Only rows 0..R-1 hold
+    // partial sums; they are walked into gemv_reduce, which emits the single
+    // result row. `drain_done` still pulses once, so the caller's protocol is
+    // the same -- but only one row is valid, and rows >= R must be ignored.
+    generate
+        if (R_SPLIT == 1) begin : G_GEMM_DRAIN
+            acc_drain #(.S(S), .W_ACC(W_ACC)) u_drain (
+                .clk         (clk),
+                .rst_n       (rst_n),
+                .acc_packed  (acc_packed),
+                .drain       (drain),
+                .drain_busy  (drain_busy),
+                .drain_row   (drain_row),
+                .drain_data  (drain_data),
+                .drain_valid (drain_valid),
+                .drain_done  (drain_done)
+            );
+        end else begin : G_GEMV_DRAIN
+            // Walk the R partial rows out of the array one per cycle, in the
+            // same shape acc_drain presents them, and reduce as they arrive.
+            localparam int RW2 = (S <= 2) ? 1 : $clog2(S);
+
+            reg  [7:0]  row_r;
+            reg         active_r;
+
+            wire signed [W_ACC*S-1:0] row_data =
+                acc_packed[W_ACC*S*row_r[RW2-1:0] +: W_ACC*S];
+
+            wire        out_valid_w;
+            wire [7:0]  out_row_w;
+            wire signed [W_ACC*S-1:0] out_data_w;
+            wire        reduce_done;
+
+            always @(posedge clk) begin
+                if (!rst_n) begin
+                    row_r    <= 8'd0;
+                    active_r <= 1'b0;
+                end else if (drain) begin
+                    active_r <= 1'b1;
+                    row_r    <= 8'd0;
+                end else if (active_r) begin
+                    if (row_r == R_SPLIT - 1)
+                        active_r <= 1'b0;
+                    else
+                        row_r <= row_r + 8'd1;
+                end
+            end
+
+            assign drain_busy  = active_r;
+            assign drain_valid = out_valid_w;
+            assign drain_data  = out_data_w;
+            assign drain_done  = reduce_done;
+            assign drain_row   = 8'd0;   // GEMV produces exactly one row
+
+            gemv_reduce #(.S(S), .W_ACC(W_ACC), .R(R_SPLIT)) u_reduce (
+                .clk       (clk),
+                .rst_n     (rst_n),
+                .in_valid  (active_r),
+                .in_row    (row_r),
+                .in_data   (row_data),
+                .out_valid (out_valid_w),
+                .out_row   (out_row_w),
+                .out_data  (out_data_w),
+                .done_r    (reduce_done)
+            );
+        end
+    endgenerate
 
     reg started_r;
     always @(posedge clk) begin

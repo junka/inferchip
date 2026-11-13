@@ -82,19 +82,30 @@ module gemv_reduce #(
             reg signed [W_ACC-1:0] part [0:R*S-1];
             reg [7:0] got;
 
-            integer i;
+            // Storage is written per-element in generated always blocks, not
+            // in a for-loop inside one block: Verilator rejects "delayed
+            // assignment to array inside for loops" (BLKLOOPINIT), even though
+            // Icarus accepts it. Elaborating the loop away is also what the
+            // hardware looks like -- R*S independent registers.
+            genvar ei, ej;
+            for (ei = 0; ei < R; ei = ei + 1) begin : G_PART_ROW
+                for (ej = 0; ej < S; ej = ej + 1) begin : G_PART_COL
+                    always @(posedge clk) begin
+                        if (!rst_n)
+                            part[ei*S + ej] <= {W_ACC{1'b0}};
+                        else if (in_valid && in_row == ei)
+                            part[ei*S + ej] <= in_data[W_ACC*ej +: W_ACC];
+                    end
+                end
+            end
+
             always @(posedge clk) begin
-                if (!rst_n) begin
+                if (!rst_n)
                     got <= 8'd0;
-                    for (i = 0; i < R*S; i = i + 1)
-                        part[i] <= {W_ACC{1'b0}};
-                end else if (in_valid && in_row < R) begin
-                    for (i = 0; i < S; i = i + 1)
-                        part[in_row*S + i] <= in_data[W_ACC*i +: W_ACC];
+                else if (in_valid && in_row < R)
                     // Input arrives one row per cycle in order, so a counter
                     // is enough -- no need to track which rows landed.
                     got <= (got == R - 1) ? 8'd0 : got + 8'd1;
-                end
             end
 
             // Complete set lands on the cycle `got` wraps to 0; the sum is

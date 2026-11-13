@@ -167,7 +167,10 @@ async def test_gemv_delivers_each_segment_its_own_k(dut):
             block = tc // seg
             local = tc % seg
             k = block * K_BLOCK + local + j * seg
-            want = a_fill(j, k) & 0xFF
+            # A is ONE activation vector shared by every segment: in a GEMV
+            # there is a single A[k], not one per array row. So the expected
+            # value comes from row 0 regardless of which segment is asking.
+            want = a_fill(0, k) & 0xFF
             assert a[j] == want, (
                 f"row {j} t_cycle {tc}: got {a[j]}, want {want} (k={k})")
 

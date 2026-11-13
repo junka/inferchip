@@ -283,11 +283,16 @@ module tile_sram #(
             // No wrap and no skew -- every byte a segment needs is in the
             // SAME k-block, because the split is inside the block.
             //
-            // A: one scalar per segment (the activation for that k),
-            //    broadcast down the segment's row.
-            // B: S bytes per segment, one per array column. The memory layout
-            //    is b_m[col*K_BLOCK + k], so column c's byte for segment j is
-            //    at c*K_BLOCK + (addr_idx + j*SEG).
+            // A: ONE activation vector shared by every segment. In a GEMV
+            //    there is a single A[k] per k, not one per row, so the value
+            //    comes from row 0 of the A buffer regardless of which segment
+            //    is asking. Reading a_m[j*...] would give each segment a
+            //    different activation and the summed result would be
+            //    meaningless -- caught by the reference test, which passed at
+            //    all-ones (every row identical) and failed on real values.
+            //
+            // B: S bytes per segment, one per array column, strided in memory
+            //    as b_m[col*K_BLOCK + k].
             for (j = 0; j < S; j = j + 1) begin : G_READ
                 wire              in_range;
                 wire [KW-1:0]     addr;
@@ -296,9 +301,9 @@ module tile_sram #(
                 assign addr     = addr_idx + j * SEG;
                 assign in_range = (j < R_SPLIT) && (gk < N_KB * SEG);
 
-                assign a_val = (buf_idx == 2'd0) ? a_m0[j * K_BLOCK + addr] :
-                               (buf_idx == 2'd1) ? a_m1[j * K_BLOCK + addr] :
-                                                   a_m2[j * K_BLOCK + addr];
+                assign a_val = (buf_idx == 2'd0) ? a_m0[addr] :
+                               (buf_idx == 2'd1) ? a_m1[addr] :
+                                                   a_m2[addr];
 
                 assign a_out_packed[8*j +: 8] = in_range ? a_val : 8'sd0;
             end

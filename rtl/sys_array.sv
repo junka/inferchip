@@ -80,9 +80,24 @@ module sys_array #(
         for (r = 0; r < S; r = r + 1) begin : G_ROW
             for (c = 0; c < S; c = c + 1) begin : G_COL
 
-                // ---- A operand: left edge from the row input -------------
+                // ---- A operand -------------------------------------------------
+                // GEMM: injected at the row's left edge and flows right, which
+                // is how one activation reaches all S columns over S cycles.
+                //
+                // GEMV: A is ONE scalar per segment, needed by every column on
+                // the same cycle. Letting it flow costs S-1 cycles of skew,
+                // which would cut into the reduction (column c would lose c
+                // MACs per k-block -- measured as the all-ones test returning
+                // K-2c per column at N_KB=2). Broadcasting the row's scalar to
+                // every column removes the skew entirely and keeps the run at
+                // K/R + 2S-1.
                 wire signed [7:0] a_pe_in;
                 if (c == 0) begin : G_A_EDGE
+                    assign a_pe_in = a_in_packed[8*r +: 8];
+                end else if (R_SPLIT > 1 && r < R_SPLIT) begin : G_A_BCAST
+                    // Broadcast ONLY in GEMV mode. With R_SPLIT=1 this branch
+                    // must be unreachable, or row 0 stops flowing and every
+                    // GEMM result breaks -- which it did, immediately.
                     assign a_pe_in = a_in_packed[8*r +: 8];
                 end else begin : G_A_FLOW
                     assign a_pe_in = a_h[r][c-1];
@@ -99,17 +114,32 @@ module sys_array #(
                     assign b_pe_in = b_v[r-1][c];
                 end
 
-                // ---- clear wavefront: top-left corner only ---------------
+                // ---- clear wavefront -------------------------------------
+                // GEMM: one wavefront from PE(0,0). PE(r,c) receives it at
+                // cycle r+c, which is exactly when its first product arrives,
+                // because A is injected at row r on cycle r and B at column c
+                // on cycle c.
+                //
+                // GEMV: A is broadcast to every column and B is injected at
+                // every column, so every PE in a segment produces its first
+                // product on cycle 0. The clear must therefore reach them all
+                // at cycle 0 too -- propagating it rightward would arrive at
+                // column c on cycle c and lose c MACs (measured as the
+                // all-ones test returning K-2c per column at N_KB=2).
+                //
+                // This makes a segment row LOOK unlike a systolic row, and it
+                // is: in GEMV the S PEs of a segment are independent dot-product
+                // units sharing one broadcast activation, not a chain.
                 wire clear_pe_in;
                 if (r == 0 && c == 0) begin : G_CLR_ORIGIN
+                    assign clear_pe_in = clear;
+                end else if (R_SPLIT > 1 && r < R_SPLIT) begin : G_CLR_SEG
                     assign clear_pe_in = clear;
                 end else if (r == 0) begin : G_CLR_TOP
                     assign clear_pe_in = clear_h[r][c-1];
                 end else if (c == 0) begin : G_CLR_LEFT
                     assign clear_pe_in = clear_v[r-1][c];
                 end else begin : G_CLR_MID
-                    // Interior PEs are driven from above; the left neighbour
-                    // carries the identical value, so either input is fine.
                     assign clear_pe_in = clear_v[r-1][c];
                 end
 

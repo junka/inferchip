@@ -7,6 +7,7 @@ __pycache__/
 # Simulator build output
 sim/build/
 sim/obj_s*/
+sim/obj_gemv_*/
 sim/obj_cyc_*/
 sim/obj_edge_*/
 sim/synth/

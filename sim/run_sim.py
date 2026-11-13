@@ -49,6 +49,7 @@ def main() -> int:
         params["K_BLOCK"] = kblock
     if top == "array_layer":
         params["N_KB"] = int(os.environ.get("N_KB", "3"))
+        params["R_SPLIT"] = int(os.environ.get("R_SPLIT", "1"))
     if top == "tile_sram":
         params["N_KB"] = int(os.environ.get("N_KB", "1"))
         params["DEMAND_BYTES"] = int(os.environ.get("DEMAND_BYTES", "0"))
