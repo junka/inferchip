@@ -1,7 +1,7 @@
 PY ?= python3
 PYTEST ?= $(PY) -m pytest
 
-.PHONY: help budget area power cycles cycles-check edge-check sram-check timing sram-audit cache chain devmem capacity tps compete soc ladder hbm4 buy dp prefill gemv synth synth-sky130 sim sim-tile sim-layer sim-reduce sim-gemv sim-vl sim-vl-128 sim-all json test lint clean
+.PHONY: help budget area power cycles cycles-check edge-check sram-check timing sram-audit cache chain devmem capacity tps compete soc ladder hbm4 buy dp prefill gemv synth synth-sky130 sim sim-tile sim-layer sim-reduce sim-gemv sim-gemv-e2e sim-vl sim-vl-128 sim-all json test lint clean
 
 help:
 	@echo "infchip — stage 0 (model + spec)"
@@ -35,6 +35,8 @@ help:
 	@echo "  make sim-layer gapless multi-k reduction testbench"
 	@echo "  make sim-reduce GEMV R-way reduction (R=1/2/4)"
 	@echo "  make sim-gemv GEMV feeder K-split (R=1/2/4)"
+	@echo "  make sim-gemv-e2e  GEMV through array_layer (one output row)"
+	@echo "  make gemv-b3  S=128 GEMV on b3 (needs 62 GB to verilate)"
 	@echo "  make sim-vl   Verilator C++ bench (S=8, scales to 128)"
 	@echo "  make sim-all  all RTL testbenches"
 	@echo "  make json     both reports, plus machine-readable JSON"
@@ -73,6 +75,15 @@ sim-gemv:
 	TOP=tile_sram TEST_MODULE=test_tile_sram_gemv R_SPLIT=1 ARRAY_S=8 K_BLOCK=32 N_KB=3 $(PY) sim/run_sim.py
 	TOP=tile_sram TEST_MODULE=test_tile_sram_gemv R_SPLIT=2 ARRAY_S=8 K_BLOCK=32 N_KB=3 $(PY) sim/run_sim.py
 	TOP=tile_sram TEST_MODULE=test_tile_sram_gemv R_SPLIT=4 ARRAY_S=8 K_BLOCK=32 N_KB=3 $(PY) sim/run_sim.py
+
+# The whole GEMV chain, one output row instead of S rows.
+sim-gemv-e2e:
+	TOP=array_layer TEST_MODULE=test_array_layer_gemv R_SPLIT=2 ARRAY_S=8 K_BLOCK=32 N_KB=3 $(PY) sim/run_sim.py
+	TOP=array_layer TEST_MODULE=test_array_layer_gemv R_SPLIT=4 ARRAY_S=8 K_BLOCK=32 N_KB=3 $(PY) sim/run_sim.py
+
+# S=128 needs >22 GB to verilate; the local box cannot. Runs over ssh.
+gemv-b3:
+	sh sim/run_gemv_on_b3.sh
 
 # Verilator C++ bench: scales to S=128, where Icarus gives up.
 sim-vl:
