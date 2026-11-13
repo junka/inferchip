@@ -204,3 +204,48 @@ point (S=128, K=2560):
 The model predicted 3.4× for R=2 and the hardware now agrees, including the
 side effect it did not originally account for: streaming K in one pass removes
 the per-k-block pipeline fill as well as splitting the work.
+
+## 9. End-to-end through `array_layer` (2026-11-12)
+
+The chain is wired: `tile_sram` feeds segments, `sys_array` computes them,
+`gemv_reduce` combines them, `array_layer` presents **one** result row instead
+of S. Verified by `make sim-gemv-e2e` (R=2 and R=4, three configurations).
+
+### Three alignment bugs this exposed
+
+All three were invisible at the component level and only appeared once the
+pieces were connected. Each is a different kind of mistake.
+
+**1. Clear arrived late.** A segment's first product lands on cycle 0 for
+every column — B is injected per column and A is broadcast. But the clear
+still travelled rightward and reached column c on cycle c, so column c lost
+its first c MACs. The all-ones test showed it precisely: `K − 2c` per column
+at N_KB=2. Fixed by broadcasting clear across segment rows.
+
+**2. A must be broadcast, not systolic.** Letting A flow right costs S−1
+cycles of skew, which is exactly what the split cannot afford — at S=128 that
+would have eaten 127 of every 256 cycles. Broadcasting the row scalar to all
+columns keeps the run at `K/R + 2S−1`.
+
+> The guard is `R_SPLIT > 1 && r < R_SPLIT`, not `r < R_SPLIT`. The shorter
+> form broadcasts row 0 at `R_SPLIT=1` and broke every GEMM result in the
+> repository — `make sim` went 8/8 → 1/8 in one edit. It is the obvious way to
+> get this wrong, which is why the condition is spelled out.
+
+**3. A is one vector, shared by all segments.** `tile_sram` was emitting
+`a_m[j*K_BLOCK + addr]` — a different activation row per segment. The
+reduction then summed different products, and the reference test failed on
+real values *while passing at all-ones*. That asymmetry is the useful signal:
+the all-ones check catches timing errors, the reference check catches value
+errors, and neither alone is enough.
+
+### A portability lesson
+
+`gemv_reduce` originally wrote its storage from inside a `for` loop in one
+`always` block. Icarus accepts that; **Verilator rejects it**
+(`BLKLOOPINIT: Delayed assignment to array inside for loops`). The code now
+elaborates the loop into per-element `always` blocks — which is also what the
+hardware is: `R*S` independent registers.
+
+This only surfaced because S=128 has to run under Verilator on b3 (the local
+box cannot hold the build). A single-simulator workflow would have shipped it.
