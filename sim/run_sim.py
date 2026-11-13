@@ -34,7 +34,8 @@ def main() -> int:
     sources = [str(ROOT / "rtl/mac_pe.sv"), str(ROOT / "rtl/sys_array.sv"),
                str(ROOT / "rtl/tile_sram.sv"), str(ROOT / "rtl/array_tile.sv"),
                str(ROOT / "rtl/array_layer.sv"), str(ROOT / "rtl/acc_drain.sv"),
-               str(ROOT / "rtl/sram_port.sv")]
+               str(ROOT / "rtl/sram_port.sv"),
+               str(ROOT / "rtl/gemv_reduce.sv")]
     top = os.environ.get("TOP", "sys_array")
     kblock = int(os.environ.get("K_BLOCK", "16"))
     build_dir = ROOT / "sim" / "build" / f"{top}_s{side}"
@@ -52,6 +53,8 @@ def main() -> int:
         params["N_KB"] = int(os.environ.get("N_KB", "1"))
         params["DEMAND_BYTES"] = int(os.environ.get("DEMAND_BYTES", "0"))
         params["PORT_BYTES"] = int(os.environ.get("PORT_BYTES", "64"))
+    if top == "gemv_reduce":
+        params["R"] = int(os.environ.get("R_SPLIT", "2"))
     runner.build(
         sources=sources,
         hdl_toplevel=top,
@@ -65,7 +68,8 @@ def main() -> int:
     module = os.environ.get("TEST_MODULE",
                             {"array_tile": "test_array_tile",
                              "array_layer": "test_array_layer",
-                             "tile_sram": "test_sram_port"}.get(
+                             "tile_sram": "test_sram_port",
+                             "gemv_reduce": "test_gemv_reduce"}.get(
                                  top, "test_sys_array"))
     # cocotb only turns failures into a non-zero exit under pytest; here the
     # runner returns normally even when a testcase failed, so a bare

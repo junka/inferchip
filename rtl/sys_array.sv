@@ -32,19 +32,36 @@
 
 module sys_array #(
     parameter int S     = 8,     // array side; 8 for sim, 128 for the real part
-    parameter int W_ACC = 32
+    parameter int W_ACC = 32,
+    // GEMV mode: split the reduction across the first R_SPLIT rows.
+    //
+    // At batch 1 an S x S output-stationary array computes one useful row --
+    // 127 of 128 rows idle, ~0.6% utilisation. Giving each of the first R rows
+    // a *different k-chunk* of the same output uses them for real MACs, and a
+    // reduction of log2(R) steps combines the partial sums.
+    //
+    // This cannot be done by widening the existing feed, because B flows DOWN
+    // a column: every row would see the same k. The segments must each inject
+    // their own B (and their own clear), which is why this parameter exists
+    // rather than a wider port.
+    parameter int R_SPLIT = 1
 ) (
     input  wire                          clk,
     input  wire                          rst_n,
-    input  wire                          clear,   // one cycle, into PE(0,0)
+    input  wire                          clear,   // one cycle, into each segment head
     input  wire                          en,      // advance one MAC step
     // Per-row A injection, packed: row r occupies a_in_packed[8*r +: 8].
     // Packed rather than unpacked arrays because Icarus has uneven support for
     // unpacked ports, and packed ports map directly onto the row wires.
     input  wire signed [8*S-1:0]         a_in_packed,
-    // Per-column B injection, packed: column c occupies b_in_packed[8*c +: 8].
-    input  wire signed [8*S-1:0]         b_in_packed,
+    // Per-segment B injection. Segment r occupies
+    // b_in_packed[8*(r*S + c) +: 8] for column c. With R_SPLIT=1 this is the
+    // classic single top-edge row and the port is 8*S wide, so existing
+    // instantiations are unchanged.
+    input  wire signed [8*S*R_SPLIT-1:0] b_in_packed,
     // Accumulators, packed row-major: C[r][c] = acc_packed[W_ACC*(r*S+c) +: W_ACC]
+    // Rows 0..R_SPLIT-1 hold PARTIAL sums in GEMV mode; rows >= R_SPLIT are
+    // unused. The caller must reduce them (see gemv_reduce.sv).
     output wire signed [W_ACC*S*S-1:0]   acc_packed
 );
 
@@ -72,9 +89,12 @@ module sys_array #(
                 end
 
                 // ---- B operand: top edge from the column input -----------
+                // With R_SPLIT > 1 the first R rows each start their own
+                // vertical segment, so every segment receives A[k] and B[k][c]
+                // on the same cycle and the alignment holds regardless of r.
                 wire signed [7:0] b_pe_in;
-                if (r == 0) begin : G_B_EDGE
-                    assign b_pe_in = b_in_packed[8*c +: 8];
+                if (r < R_SPLIT) begin : G_B_EDGE
+                    assign b_pe_in = b_in_packed[8*(r*S + c) +: 8];
                 end else begin : G_B_FLOW
                     assign b_pe_in = b_v[r-1][c];
                 end
