@@ -165,3 +165,42 @@ end-to-end. The array can consume segments and the reducer can combine them,
 but nothing feeds them. That is the next piece, and it is the one the model
 says is expensive: R=2 needs 258 B/cycle against a 512 B/cycle port (fine),
 R=4 needs 516 (one byte over).
+
+## 8. Feeder status: K-split read mode (2026-11-12)
+
+`tile_sram` now has the read mode, so `R_SPLIT > 1` runs end-to-end.
+
+**The addressing is not a wider skew.** In GEMM mode the skew aligns A with B
+across the diagonal. In GEMV mode there is no diagonal — m=1, so A is one
+scalar broadcast across a row, and the only difference between segments is
+which k they read. Within each k-block, segment j reads `addr_idx + j*SEG`:
+a plain offset, no wrap.
+
+**Two bugs found in simulation:**
+
+1. **`addr_idx` still counted to `K_BLOCK-1` in GEMV mode.** Row j walked past
+   its own SEG-wide chunk into the next k-block's data — visible as row 1
+   returning k=96 where k=32 was expected. Fixed with `ADDR_LAST`
+   (`K_BLOCK-1` for R=1, `SEG-1` otherwise). R=1 unaffected.
+2. **The testbench was wrong three times before the RTL was.** Indexing
+   expected values by sample number, then by a global k that ignored the
+   k-block term. Worth recording because establishing "harness or hardware?"
+   took longer than the fix.
+
+**Verified:** 9 configurations (S=4/8, K_BLOCK=16/32/64, N_KB=1/2/3, R=1/2/4),
+4 tests each. `make sim-gemv`.
+
+**What this means for the speedup claim.** The feeder's run length is now
+`K/R + 2S-1` instead of `ceil(K/K_BLOCK) * (K_BLOCK + 2S-1)`. At the design
+point (S=128, K=2560):
+
+| | steps | vs baseline |
+|---|---|---|
+| baseline (k-blocked, 10 × 511) | 5,110 | 1.00× |
+| R=1, one pass | 2,815 | 1.82× |
+| **R=2** | 1,535 | **3.33×** |
+| R=4 | 895 | 5.71× |
+
+The model predicted 3.4× for R=2 and the hardware now agrees, including the
+side effect it did not originally account for: streaming K in one pass removes
+the per-k-block pipeline fill as well as splitting the work.
