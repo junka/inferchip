@@ -1,7 +1,7 @@
 PY ?= python3
 PYTEST ?= $(PY) -m pytest
 
-.PHONY: help budget area power cycles cycles-check edge-check sram-check timing sram-audit cache chain devmem capacity tps compete soc ladder hbm4 buy dp prefill synth synth-sky130 sim sim-tile sim-layer sim-vl sim-vl-128 sim-all json test lint clean
+.PHONY: help budget area power cycles cycles-check edge-check sram-check timing sram-audit cache chain devmem capacity tps compete soc ladder hbm4 buy dp prefill gemv synth synth-sky130 sim sim-tile sim-layer sim-vl sim-vl-128 sim-all json test lint clean
 
 help:
 	@echo "infchip — stage 0 (model + spec)"
@@ -27,6 +27,7 @@ help:
 	@echo "  make buy      buy vs build: what is yours in an HBM package"
 	@echo "  make dp       HBM4E design point: what the memory decision flips"
 	@echo "  make prefill  prefill TTFT and image latency at the design point"
+	@echo "  make gemv     GEMV datapath: gain, and the port-width wall"
 	@echo "  make synth    Yosys synthesis: cell counts, MAC-area check"
 	@echo "  make synth-sky130  same, with real Sky130 cell areas"
 	@echo "  make sim      systolic-array RTL testbench (S=8)"
@@ -144,6 +145,11 @@ dp:
 # earlier figure omitted; image gen flipped to compute-bound at 8.2 TB/s.
 prefill:
 	$(PY) -m model.prefill_check
+
+# K-split GEMV: fills the idle rows at batch 1. The wall is local SRAM port
+# width, not row count.
+gemv:
+	$(PY) -m model.gemv
 
 # Yosys synthesis: generic cell/transistor counts for a PE and small arrays.
 # Gives an independent estimate of area_power.mac_um2 (the largest cost term).

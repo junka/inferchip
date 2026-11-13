@@ -1,0 +1,111 @@
+# GEMV datapath: the gain, and the wall
+
+`make gemv` — `model/gemv.py`, `tests/test_gemv.py`.
+
+**Short answer: R=2 is free and worth 3.4×. R=4 needs one more thing — a wider
+local SRAM port — and is worth 6.1×. Past that DRAM caps it, so there is no
+point going further.**
+
+The interesting part is not the row sweep. It is that **port width, not row
+count, is the design variable.**
+
+---
+
+## 1. The problem, precisely
+
+| | |
+|---|---|
+| Useful MACs per token | 4.21 G |
+| Chip MAC capacity | 688 T MAC/s |
+| At 100% utilisation | 163,411 tok/s |
+| **Baseline utilisation** | **0.6%** |
+
+At batch 1 the tile is 128×128 and m=1, so **127 of 128 rows are idle**. The
+array is not short on MACs — it is short on useful rows.
+
+The fix: give the idle rows different **k-chunks** of the same output, then
+reduce across rows. Output tile stays 128, K splits R ways, reduction is
+log2(R) steps:
+
+```
+cycles per tile = K/R + log2(R) + (2S - 1)
+```
+
+## 2. A baseline correction
+
+`cycles.py` reads `ArrayConfig.chip_dram_gbs`, which was **still 256 GB/s**
+after the design point moved to 8.2 TB/s. Every decode figure in this project
+was therefore computed against the old interface.
+
+At 8.2 TB/s the baseline is **546 tok/s array-bound** (the k-blocked schedule
+with a 2S−1 fill per output tile). Earlier "974 tok/s" mixed a compute-only
+number with a DRAM term that is no longer binding.
+
+## 3. The gain
+
+| R | cycles/token | array tok/s | L1 B/cyc | stall | effective | gain |
+|---|---|---|---|---|---|---|
+| 1 | 1,484,629 | 1,010 | 129 | 1× | 1,010 | 1.8× |
+| **2** | 797,184 | 1,882 | 258 | 1× | **1,882** | **3.4×** |
+| 4 | 453,675 | 3,306 | 516 | **2×** | 1,653 | 3.0× |
+| 8 | 282,134 | 5,317 | 1,032 | 3× | 1,772 | 3.2× |
+
+**Row 4 is the interesting one**: the array *would* do 3,306 tok/s, but the
+port misses by four bytes and the integral stall throws it away.
+
+## 4. The wall: port width, not row count
+
+A row needs 128 weight bytes plus **one activation scalar** broadcast across
+the row's 128 columns — so R rows need `R*128 + R` B/cycle.
+
+> Getting this wrong matters: assuming R×128 activations (instead of R) makes
+> each row look 128× more expensive than it is.
+
+The port is **integral** (see `rtl/sram_port.sv` — `ceil(DEMAND/PORT)`), so one
+byte over costs a whole extra cycle. That is why R=4 at 516 B/cycle against a
+512 B/cycle port loses half its throughput.
+
+| Port | Fits R | array tok/s | effective | gain |
+|---|---|---|---|---|
+| **512 B/cyc (current)** | 2 | 1,882 | 1,882 | **3.4×** |
+| **1,024 B/cyc** | 4 | 3,306 | 3,306 | **6.1×** |
+| 2,048 B/cyc | 8 | 5,317 | **3,895** | 7.1× |
+
+At 2,048 bytes/cycle the array outruns DRAM and the **3,895 tok/s interface
+ceiling** is reached. No row count past that helps.
+
+## 5. Recommendation
+
+| Step | Cost | Gain | Verdict |
+|---|---|---|---|
+| **R=2 at 512 B/cyc** | none — fits the existing port | **3.4×** (1,882 tok/s) | **do this** |
+| R=4 at 1,024 B/cyc | additional banks in `tile_sram` | **6.1×** (3,306 tok/s) | worth it if SRAM allows |
+| R=8 at 2,048 B/cyc | 4× the port | 7.1× (3,895, DRAM-capped) | not worth it |
+
+**Take R=2 now.** It needs no SRAM change and lifts single-stream decode from
+546 to 1,882 tok/s.
+
+**Widen the port once** if the SRAM budget allows — 1,024 B/cycle buys R=4 and
+6.1×, and gets within 15% of the DRAM ceiling. This is the same bank area the
+SRAM audit already flagged as tight, so it is a real trade, not free.
+
+**Stop at R=4.** Beyond it the limit is the 8.2 TB/s interface, which is a
+different decision (already made).
+
+## 6. What this means for the design
+
+The GEMV datapath turns decode from array-bound into DRAM-bound, which is the
+correct end state: memory is expensive and should be the thing you saturate.
+
+Two implementation consequences:
+
+1. **`tile_sram` needs a K-split read mode.** Today it serves one row's worth
+   of operands per cycle; R-way split serves R different k for the same output
+   tile. The addressing is a different pattern, not a wider version of the
+   current one.
+2. **The array needs a reduction path.** Partial sums from R rows must be added
+   in log2(R) steps — R=2 is a single add, R=4 is two. That is new hardware in
+   or beside the array, and it is not modelled by `cycles.py` beyond the
+   log2(R) cycle count.
+
+Both are RTL work, and both are small compared to what already exists.
