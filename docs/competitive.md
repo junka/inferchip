@@ -72,9 +72,14 @@ not apply at 128 GB**.
 |---|---|
 | Stacks | 6 × 24 GB = 144 GB |
 | Bandwidth | **7.2 TB/s** (vs 512 GB/s LPDDR) |
-| Interposer | 726 mm² of stacks + 372 mm² die ≈ 1,064 mm² |
-| Reticles | **~1.2** — within what B200-class parts already build |
+| Interposer | 6 stacks flanking the die: 62–84 mm wide, ~1.6–1.8 reticles of area |
+| Package | **2-reticle-column CoWoS-class** — H100/B200 territory, not a standard BGA |
 | DRAM cost | ~$9,600 (vs ~$512 LPDDR) |
+
+> The first version of this table said "~1.2 reticles, within what B200-class
+> parts already build." The area figure was roughly right and the conclusion
+> was wrong: width, not area, is the constraint, and 62 mm across a 26 mm
+> reticle needs stitching. See `docs/soc-hbm.md` for the corrected floorplan.
 
 During the 1 TB study I concluded HBM was "a different product class" because
 it needed 43 stacks and six reticles of interposer. **True at 1 TB, false at
