@@ -104,3 +104,49 @@ def test_gain_is_measured_against_the_real_baseline():
     r2 = next(r for r in sweep_rows(port_bytes=512) if r.rows == 2)
     assert r2.gain == pytest.approx(r2.effective_tok_s / base, rel=1e-6)
     assert r2.gain > 3.0
+
+
+# --------------------------------------------------------------------------
+# The load-port bound (found by measuring at S=128)
+# --------------------------------------------------------------------------
+
+def test_r2_is_not_load_bound():
+    """R=2 clears the loader by ~2.6% -- the last split that does."""
+    r2 = next(r for r in sweep_rows(port_bytes=512) if r.rows == 2)
+    assert not r2.load_bound
+
+
+def test_r4_is_load_bound():
+    """The feeder fills one k-index per clock, so R=4 outruns it."""
+    r4 = next(r for r in sweep_rows(port_bytes=512) if r.rows == 4)
+    assert r4.load_bound
+
+
+def test_sustained_never_exceeds_effective():
+    for r in sweep_rows(port_bytes=512):
+        assert r.sustained_tok_s <= r.effective_tok_s + 1
+
+
+def test_widening_the_read_port_gains_little_because_the_loader_caps():
+    """The earlier "R=4 gives 6.1x" claim ignored the loader.
+
+    At 1024 B/cycle the array could do R=4 at 3306 tok/s. The loader caps it
+    at ~1931, so widening buys 1653 -> 1931 (+17%), not 6.1x. Honest reading:
+    widening helps a little, and the next limit is the load path.
+    """
+    narrow = next(r for r in sweep_rows(port_bytes=512) if r.rows == 4)
+    wide = next(r for r in sweep_rows(port_bytes=1024) if r.rows == 4)
+    assert wide.effective_tok_s > narrow.effective_tok_s      # array is faster
+    assert wide.load_bound and narrow.load_bound              # loader caps both
+    assert wide.sustained_tok_s < 0.65 * wide.effective_tok_s, (
+        "the load bound must materially cap the widened array")
+
+
+def test_r2_needs_no_port_change_and_is_within_3pct_of_the_best():
+    """R=2 on today's port is the right call: no SRAM work, negligible loss."""
+    narrow_r2 = next(r for r in sweep_rows(port_bytes=512) if r.rows == 2)
+    best = max(r.sustained_tok_s for r in sweep_rows(port_bytes=1024))
+    assert narrow_r2.sustained_tok_s > 0.96 * best
+
+
+

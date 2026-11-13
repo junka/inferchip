@@ -62,6 +62,12 @@ class GemvRow:
     l1_stall_ratio: float
     effective_tok_s: float
     gain: float
+    # Whether the k-block loader, not the array or DRAM, is the limit. The
+    # feeder fills one k-index per clock; R-way splitting consumes blocks R
+    # times faster, so past R=1 the loader caps sustained throughput even
+    # though a single reduction's cycle count still shrinks.
+    load_bound: bool = False
+    sustained_tok_s: float = 0.0
 
     def as_dict(self) -> Dict[str, object]:
         return {
@@ -72,6 +78,8 @@ class GemvRow:
             "l1_stall_ratio": self.l1_stall_ratio,
             "effective_tok_s": self.effective_tok_s,
             "gain": self.gain,
+            "load_bound": self.load_bound,
+            "sustained_tok_s": self.sustained_tok_s,
         }
 
 
@@ -141,10 +149,34 @@ def sweep_rows(rows_options=(1, 2, 4, 8, 16, 32), n_arrays: int = 28,
         ratio = max(1.0, math.ceil(l1 / port_bytes))
         # A stalled port stretches every step by `ratio`.
         eff = min(arr_tps / ratio, dram_ceiling)
+
+        # ---- LOAD side, which the first version of this model omitted -----
+        # The feeder fills ONE k-index per clock (S A-bytes + S B-bytes), so
+        # loading one token's whole K takes sum(layer.k) cycles no matter what
+        # R is. The array's compute time falls as 1/R, so past some R the
+        # loader becomes the limit and further splitting buys nothing.
+        #
+        # At the design point sum(layer.k) = 776,704 cycles, so:
+        #   R=1 compute 1,484,629  -> compute-bound
+        #   R=2 compute   797,184  -> compute-bound, by 2.6%
+        #   R=4 compute   453,675  -> LOAD-bound
+        # R=2 is the last split that is not limited by loading, and it clears
+        # the loader by only 20k cycles -- close enough that the next section
+        # of hardware work should widen the load port rather than add rows.
+        load_cycles = sum(l.k for l in layers)
+        comp_cycles = cyc
+        is_load_bound = load_cycles > comp_cycles
+        sustained_cycles = max(comp_cycles, load_cycles)
+
         out.append(GemvRow(
             rows=r, cycles_per_token=cyc, array_tok_s=arr_tps,
             l1_bytes_per_cycle=float(l1), l1_stall_ratio=ratio,
-            effective_tok_s=eff, gain=eff / base_tps))
+            effective_tok_s=eff, gain=eff / base_tps,
+            load_bound=is_load_bound,
+            # Sustained = the slowest of the three limits. `effective_tok_s`
+            # already folds in the port stall and the DRAM ceiling; the loader
+            # is a third, independent bound.
+            sustained_tok_s=min(eff, clock_ghz * 1e9 / load_cycles)))
     return out
 
 

@@ -109,6 +109,19 @@ int main(int argc, char** argv) {
     d->rst_n = 1;
 
     // ---- load every k-block up front (this bench does not refill) --------
+    // N_KB must not exceed N_BUF: this bench preloads and never refills, so a
+    // tenth k-block into three buffers silently overwrites and the feeder then
+    // streams the wrong data. The first S=128 run did exactly that and came
+    // back with the right cycle count (1535) and every value wrong -- a
+    // failure mode that looks like an RTL bug and is not.
+    if (N_KB > N_BUF) {
+        std::printf("\n  SKIP: N_KB=%d > N_BUF=%d; this bench preloads and "
+                    "does not refill.\n", N_KB, N_BUF);
+        std::printf("  Use N_KB <= %d, or extend the bench with a live "
+                    "loader.\n\n", N_BUF);
+        delete d;
+        return 2;
+    }
     for (int kb = 0; kb < N_KB; ++kb) {
         const int sel = kb % N_BUF;
         for (int k = 0; k < K_BLOCK; ++k) {

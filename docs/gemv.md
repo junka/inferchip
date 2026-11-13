@@ -249,3 +249,67 @@ hardware is: `R*S` independent registers.
 
 This only surfaced because S=128 has to run under Verilator on b3 (the local
 box cannot hold the build). A single-simulator workflow would have shipped it.
+
+
+## 10. The load port, found by measuring at S=128 (2026-11-12)
+
+The first b3 run at S=128, R=2 returned a **perfectly correct cycle count
+(1,535 = 3.33x) and every value wrong**. The values were a testbench bug —
+`N_KB=10` preloaded into `N_BUF=3` buffers silently overwrites — but chasing
+it surfaced a real hardware limit.
+
+### The feeder fills one k-index per clock
+
+`ld_a_data`/`ld_b_data` are each S bytes wide and carry **one reduction index**
+per cycle. Loading all of K therefore takes `K` cycles regardless of R:
+
+| | load cycles | R=1 compute | R=2 compute | R=4 compute |
+|---|---|---|---|---|
+| per token | 776,704 | 1,484,629 | 797,184 | 453,675 |
+
+**So the split's gain stops where compute crosses the loader.**
+
+| R | compute | bound by | sustained tok/s | gain |
+|---|---|---|---|---|
+| 1 | 1,484,629 | compute | 1,010 | 1.85× |
+| **2** | **797,184** | **compute** (by 2.6%) | **1,882** | **3.44×** |
+| 4 | 453,675 | **loader** | 1,931 | 3.54× |
+
+R=2 clears the loader by only 20,000 cycles — 2.6%. R=4 does not, and no
+amount of extra rows or port width helps unless the **load** side widens too.
+
+### What R=4 would need
+
+The loader must carry R k-indices per cycle:
+
+| R | A bytes/cyc | B bytes/cyc | total | vs today |
+|---|---|---|---|---|
+| 1 | 128 | 128 | 256 | exactly today's port |
+| 2 | 256 | 256 | 512 | 2× |
+| 4 | 512 | 512 | 1,024 | 4× |
+
+These are the same numbers as the read port, for the same reason: it is one
+physical width question, asked twice.
+
+### The honest conclusion
+
+**R=2 is the right stopping point, and it is worth 3.44x.** Beyond it the
+design needs a wider *load* path — not more rows, not a wider read port. That
+is a different piece of work, and this measurement is the first evidence that
+it is necessary rather than speculative.
+
+> **Model corrected to match.** `model/gemv.py` previously bounded throughput
+> by the read port and DRAM only. It now carries a third independent bound,
+> `load_bound` / `sustained_tok_s`, computed from `sum(layer.k)`.
+>
+> The earlier "R=4 gives 6.1x" figure came from that incomplete model and is
+> withdrawn. What is actually true at R=4:
+>
+> | port | R=4 effective | R=4 sustained | note |
+> |---|---|---|---|
+> | 512 B/cyc | 1,653 | 1,653 | read-port stall dominates |
+> | 1,024 B/cyc | 3,306 | **1,931** | loader dominates |
+>
+> So widening the read port moves R=4 from 1,653 to 1,931 — **+17%, not 2×**.
+> And 1,931 is only 2.6% above R=2's 1,882, which needs no SRAM change at all.
+> **That is the case for stopping at R=2.**
