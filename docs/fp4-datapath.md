@@ -145,6 +145,8 @@ is the update scale, and that is empirical.
 
 ## 4. The test surface, counted
 
+**Section retracted — see §4a.** The count was right; the consequence was not.
+
 | kind | count | consequence |
 |---|---|---|
 | RTL benches comparing exact values | 15 test modules, 9 sim targets, ~47 configurations | every bit-exact assertion becomes approximate |
@@ -154,6 +156,94 @@ is the update scale, and that is empirical.
 The RTL benches are the cost. `make sim-all` and the eleven `sim-*` targets
 assert `==` against golden models; a float datapath needs a documented
 tolerance, and each bench needs to say *why* its tolerance is what it is.
+
+### 4a. Built: `rtl/fp4_pe.sv`, and the tolerance list was wrong
+
+`make sim-fp4-pe`. The premise above — "a float datapath makes `==`
+impossible" — is false for FP4, and one PE settles it.
+
+Every e2m1 magnitude is a multiple of 0.5 (`0, .5, 1, 1.5, 2, 3, 4, 6`), so
+the whole format is `D x 2^-1` for integer `D` in `[-12, 12]`. Decode to `D`,
+multiply as integers (`|D1*D2| <= 144`, exact in int10), and
+
+    (0.5*D1) * (0.5*D2) = D1*D2 / 4
+
+is **exactly** the real product, already in the accumulator's units. There is
+no rounding anywhere in the multiplier, so the five benches in
+`sim/test_fp4_pe.py` assert `==` and pass:
+
+* all 16 codes decode to `model/precision.py`'s value
+* all 256 code pairs multiply exactly — the assertion this section said
+  would need a tolerance
+* a 32-term dot product is exactly the sum of its products
+* `clear` overwrites pre-clear accumulation
+* operands shift one cycle
+
+So the other fourteen benches keep their `==`. The tolerance work this
+section budgeted does not exist. What FP4 actually costs is **decode logic**,
+not accuracy budget.
+
+## 4b. The block scale is a structural constraint, not a tail
+
+The PE deliberately does not apply the microscaling scale: one scale covers a
+whole block, so it belongs at the block boundary. That is not a detail — it
+constrains the accumulator, and `cycles.py:337` currently assumes the opposite.
+
+**`cycles.py` charges `2S-1` once per tile**, on the stated ground that block
+`i+1`'s fill overlaps block `i`'s drain into **one** accumulator. That overlap
+exists because an int8 tile accumulates the whole `K` into one register.
+
+With block-32 scaling over `K = 2560` there are **80 distinct scales** per
+output row. Summing all 80 into one accumulator would collapse them into one,
+which is **not** the arithmetic `make accuracy` measured (§3). Two ways out:
+
+| option | cost |
+|---|---|
+| one accumulator per block | 80 x 32b = **2560 bits per PE**; an S=128 array is **5 MB** of accumulator state |
+| rescale-and-add per block | one extra multiply per block per PE = **1 per 32 MACs (3.1%)**, and a **serial** dependency in the accumulation chain |
+
+The first is not buildable. So the PE needs a rescale path, and the accumulate
+chain acquires a non-associative step every 32 MACs. That changes the *order*
+of accumulation — the sum is no longer the exact sum this module verified — and
+it means the block scale must be known at the PE, i.e. delivered with the
+operand rather than applied afterwards.
+
+**This is unresolved and it is the next real decision.** Nothing in the model
+or the RTL charges for it yet, so every FP4 throughput figure today assumes a
+scale that is free. Two open questions:
+
+1. Does the rescale-serialisation eat into the 3.1% multiply budget, or does it
+   pipeline behind the next block's MACs? Only RTL answers this.
+2. Does the accumulation order change the accuracy result materially? §3's 1.17%
+   was measured with one exact sum per block-row, not with 80 rescales.
+
+**If block-32 is too expensive structurally, the answer is a longer block, not
+a better PE** — and §4a already showed how much a wider block costs in skew
+(§4c), so the two constraints pull opposite ways.
+
+## 4c. Block length trades skew against scale traffic
+
+Measured on the existing gapless-period model (`K_BLOCK + 2S - 1` per block,
+S=128, K=2560):
+
+| `K_BLOCK` | blocks | cycles | skew overhead |
+|---|---|---|---|
+| 256 | 10 | 5110 | 50% |
+| 32 | 80 | 22960 | **89%** |
+
+Block-32 costs **4.49x** the cycles of block-256 on the same K. The reason is
+not extra fill — total fill is `K/ways` either way. It is that `2S-1 = 255`
+cycles of skew are paid **per block**, and there are eight times more blocks.
+
+So the two requirements conflict:
+
+* microscaling wants a **short** block (32) for accuracy
+* the systolic array wants a **long** block (256) to amortise its skew
+
+The 4.49x is the size of that conflict. Reconciling it — a scale block that is
+shorter than the `K_BLOCK` but longer than 32, or a PE that applies scales
+without restarting the pipeline — is the design work the accuracy result
+creates.
 
 ## 5. What this does NOT decide
 
@@ -167,6 +257,13 @@ tolerance, and each bench needs to say *why* its tolerance is what it is.
   price of a barrel shift instead of a scale multiplier.
 - **Whether the array should instead be reshaped** (m-blocking at batch > 1),
   which needs no new numeric contract at all.
+- **What the block scale costs (§4b).** No model or RTL charges for the rescale
+  path, so every FP4 throughput figure assumes it is free. It is not free: the
+  accumulator cannot span 80 differently-scaled blocks, and the two escapes
+  (one accumulator per block, or a serial rescale every 32 MACs) are 5 MB of
+  state and a non-associative accumulate step respectively.
+- **What block length is right (§4c).** Microscaling wants 32, the systolic
+  skew wants 256, and the gap between them is 4.49x in cycles.
 
 ## 6. Recommended order of work, if this is picked up
 
@@ -179,6 +276,12 @@ tolerance, and each bench needs to say *why* its tolerance is what it is.
    test against `precision.py`'s dequantised values.
 4. **Only then** the mesh and the feeder, whose changes are mechanical once the
    PE is settled.
+5. **Resolve the block scale (§4b)** before any throughput number is quoted as
+   final. It is the one item on this list that can still move the design, and
+   it is not a tail: the accumulator cannot span differently-scaled blocks, so
+   either the PE grows 80x its state or it gains a serial rescale every 32
+   MACs. §4c shows the alternative — a longer scale block — costs 4.49x in
+   systolic skew.
 
 Step 2 turned out not to kill the path, which was the point of doing it first:
 the cost of finding out was an afternoon of numpy, and the alternative was a
