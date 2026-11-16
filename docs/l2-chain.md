@@ -223,6 +223,21 @@ Both are about 4 cycles high, which is the sequencer handshake — a fixed cost
 the tile model does not itemise. At the design point that fixed term is 2.4% of
 a tile, so a layer sees close to the full 2x.
 
+### At the layer level the gain is smaller, and for a measurable reason
+
+The same comparison over a whole layer (M=8, N=16, **4 tiles**):
+
+| | R=1 | R=2/W=2 | gain |
+|---|---|---|---|
+| one reduction (S=4, K_BLOCK=16, N_KB=2) | 59 | 35 | **1.69x** |
+| that layer | 269 | 170 | **1.58x** |
+
+`4 x 59 = 236` against a measured 269, and `4 x 35 = 140` against 170: the
+inter-tile overhead is **~30 cycles at both R**. It is a fixed cost at the tile
+boundary, so it is 12% of the R=1 layer and 18% of the R=2 one — the split
+shortens the reduction and cannot shorten the boundary, so **a layer always
+gains less than a single reduction does.**
+
 That last point is the one to carry forward: **this 1.77x is the small-config
 ratio.** The split's value grows with K relative to the fixed cost, so the
 design point gets more of it, not less.
