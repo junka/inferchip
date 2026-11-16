@@ -199,57 +199,30 @@ which is **not** the arithmetic `make accuracy` measured (§3). Two ways out:
 
 | option | cost |
 |---|---|
-| one accumulator per block | 80 x 32b = **2560 bits per PE**; an S=128 array is **5 MB** of accumulator state |
+| ~~one accumulator per block~~ | **RETRACTED — see §4e. Two accumulators suffice; this row over-counted by 40x.** |
 | rescale-and-add per block | one extra multiply per block per PE = **1 per 32 MACs (3.1%)**, and a **serial** dependency in the accumulation chain |
 
-The first is not buildable. So the PE needs a rescale path, and the accumulate
-chain acquires a non-associative step every 32 MACs. That changes the *order*
-of accumulation — the sum is no longer the exact sum this module verified — and
-it means the block scale must be known at the PE, i.e. delivered with the
-operand rather than applied afterwards.
+The first option was wrong and is corrected in §4e: a PE needs **two**
+accumulators, not 80. So this is no longer an either/or. The rescale path is
+buildable, and the remaining question is only whether its extra multiply-add
+costs cycles.
 
-**This is unresolved and it is the next real decision.** Nothing in the model
-or the RTL charges for it yet, so every FP4 throughput figure today assumes a
-scale that is free. Two open questions:
+The scale itself must still be delivered with the operand, because a PE cannot
+infer a block boundary it is not told about.
 
-1. Does the rescale-serialisation eat into the 3.1% multiply budget, or does it
-   pipeline behind the next block's MACs? Only RTL answers this.
+**Two of three questions are answered; the third is not about state.**
+
+1. ~~One accumulator per block, or 80?~~ **Two.** §4b over-counted by 40x —
+   see §4e.
 2. ~~Does the accumulation order change the accuracy result materially?~~
-   **Answered: no, the order is free — but the truncation is not.** See §4d.
+   **No; only truncation does.** See §4d.
+3. **The throughput cost is still unmeasured.** The rescale adds one
+   multiply-and-add per 32 MACs. Whether that costs *cycles* depends on whether
+   it pipes behind the next block's MACs, and only RTL answers that.
 
 **If block-32 is too expensive structurally, the answer is a longer block, not
 a better PE** — and §4a already showed how much a wider block costs in skew
 (§4c), so the two constraints pull opposite ways.
-
-### 4d. The rescale costs accuracy only through truncation — `rescale_cost()`
-
-`make accuracy` now runs it. Applying the scale per block changes the **order**
-of accumulation, and that order is free: scaling each partial before adding is
-the same sum as one long dot product, exact to ~1e-15. Measured on a
-`K=512`, block-32 GEMV row:
-
-| fractional bits | truncation's own error | total |
-|---|---|---|
-| 0 | 1.3e-01 | 23.9% |
-| 2 | 3.3e-02 | 19.2% |
-| 4 | 8.8e-03 | 18.8% |
-| 8 | 5.4e-04 | 18.67% |
-| 12 | **3.3e-05** | 18.66% |
-| 16 | 2.1e-06 | 18.66% |
-
-The 18.66% floor is the quantisation error at this shape (a 1-row GEMV; the
-32-row figure in §3 is 15.62% — the difference is shape, not format).
-
-**So the answer to question 2 is a specification, not a design problem:** the
-accumulator needs **≥ 12 fractional bits**, and beyond that the rescale is free
-in accuracy. At 0 bits it costs 13%, which is why this had to be measured rather
-than waved through.
-
-**What §4d does not settle** is question 1. The rescale still costs a multiply
-every 32 MACs and still sits in the accumulate chain, so the *throughput* cost
-of §4b stands. What is now settled is that the block scale need not cost
-*accuracy* — the total is the quantisation error with or without it, provided
-the accumulator is wide enough.
 
 ## 4c. Block length trades skew against scale traffic
 
@@ -275,6 +248,71 @@ shorter than the `K_BLOCK` but longer than 32, or a PE that applies scales
 without restarting the pipeline — is the design work the accuracy result
 creates.
 
+### 4d. The rescale costs accuracy only through truncation — `rescale_cost()`
+
+`make accuracy` now runs it. Applying the scale per block changes the **order**
+of accumulation, and that order is free: scaling each partial before adding is
+the same sum as one long dot product, exact to ~1e-15. Measured on a
+`K=512`, block-32 GEMV row:
+
+| fractional bits | truncation's own error | total |
+|---|---|---|
+| 0 | 1.3e-01 | 23.9% |
+| 2 | 3.3e-02 | 19.2% |
+| 4 | 8.8e-03 | 18.8% |
+| 8 | 5.4e-04 | 18.67% |
+| 12 | **3.3e-05** | 18.66% |
+| 16 | 2.1e-06 | 18.66% |
+
+The 18.66% floor is the quantisation error at this shape (a 1-row GEMV; the
+32-row figure in §3 is 15.62% — the difference is shape, not format).
+
+**So the answer to question 2 is a specification, not a design problem:** the
+accumulator needs **≥ 12 fractional bits**, and beyond that the rescale is free
+in accuracy. At 0 bits it costs 13%, which is why this had to be measured rather
+than waved through.
+
+**What §4d does not settle** is question 3. The rescale still costs a multiply
+every 32 MACs and still sits in the accumulate chain, so the *throughput* cost
+of §4b stands. What is now settled is that the block scale need not cost
+*accuracy* — the total is the quantisation error with or without it, provided
+the accumulator is wide enough.
+
+### 4e. Two accumulators, not 80 — §4b's state estimate was 40x too high
+
+§4b's table said a block-scaled PE needs "one accumulator per block": 80 x 32 b
+= 2560 bits, 5 MB at S=128, and therefore not buildable. That mistook *one
+accumulator per scale in flight* for *one per scale in the whole row*.
+
+A row's 80 blocks are visited **one at a time**. Only two partials are ever
+live:
+
+| accumulator | holds |
+|---|---|
+| `acc_blk` | the current block's unscaled code sum |
+| `acc_row` | every completed block, already scaled and added |
+
+At a block boundary both update in the same cycle, and non-blocking assignment
+is what makes that one step rather than a race:
+
+```systemverilog
+acc_row <= acc_row + scale_blk * acc_blk;   // reads OLD acc_blk
+acc_blk <= prod_ext;                        // first MAC of the next block
+```
+
+So the required state is 2 x 32 b = **64 bits per PE**, or **128 KB at S=128** —
+§4b's figure divided by 40.
+
+The option was never "80 accumulators or a serial rescale". It is "two
+accumulators plus a multiply-add every 32 MACs", and that multiply-add is **3.1%
+of the MACs**, not a redesign. §4b's table is retracted above.
+
+**What this leaves open** is only question 3: whether the added multiply-add
+costs *cycles*. `acc_row`'s add is a serial dependency at each block boundary,
+but a block boundary is also where the pipeline is already refilling (`2S-1`
+cycles of skew), so it may hide. That needs RTL and is the last piece of the
+block-scale question.
+
 ## 5. What this does NOT decide
 
 - **Whether 4-bit is worth it.** The L2 argument says it makes R=2 affordable
@@ -287,11 +325,12 @@ creates.
   price of a barrel shift instead of a scale multiplier.
 - **Whether the array should instead be reshaped** (m-blocking at batch > 1),
   which needs no new numeric contract at all.
-- **What the block scale costs (§4b).** No model or RTL charges for the rescale
-  path, so every FP4 throughput figure assumes it is free. It is not free: the
-  accumulator cannot span 80 differently-scaled blocks, and the two escapes
-  (one accumulator per block, or a serial rescale every 32 MACs) are 5 MB of
-  state and a non-associative accumulate step respectively.
+- **What the block scale costs in cycles (§4b/§4e).** The *state* cost is now
+  known and small: two accumulators, 128 KB at S=128, not 5 MB. The *cycle*
+  cost is still uncharged — nothing in the model or the RTL pays for the
+  multiply-add at each block boundary, so every FP4 throughput figure still
+  assumes it is free. Whether it hides in the `2S-1` skew window is the open
+  RTL question.
 - **What block length is right (§4c).** Microscaling wants 32, the systolic
   skew wants 256, and the gap between them is 4.49x in cycles.
 
@@ -302,16 +341,16 @@ creates.
 2. ~~Add the accuracy chain to the model (§3)~~ — **done**, `make accuracy`.
    Per-block and through a residual proxy; the remaining unknown is the
    update-to-stream ratio.
-3. **Then one PE**, not the array: a single `mac_pe` variant with a bit-exact
-   test against `precision.py`'s dequantised values.
+3. ~~Then one PE~~ — **done**, `make sim-fp4-pe`. Five benches, all `==`. The
+   tolerance list §4 budgeted does not exist.
 4. **Only then** the mesh and the feeder, whose changes are mechanical once the
    PE is settled.
-5. **Resolve the block scale (§4b)** before any throughput number is quoted as
-   final. It is the one item on this list that can still move the design, and
-   it is not a tail: the accumulator cannot span differently-scaled blocks, so
-   either the PE grows 80x its state or it gains a serial rescale every 32
-   MACs. §4c shows the alternative — a longer scale block — costs 4.49x in
-   systolic skew.
+5. ~~Resolve the block scale (§4b)~~ — **mostly done.** §4d shows the
+   accumulation order is free and only truncation costs, needing ≥12 fractional
+   bits. §4e shows the state is two accumulators, not 80. What remains is the
+   *cycle* cost of the per-block multiply-add, which needs RTL. §4c's 4.49x
+   skew penalty for a long block is the alternative if that comes back
+   expensive.
 
 Step 2 turned out not to kill the path, which was the point of doing it first:
 the cost of finding out was an afternoon of numpy, and the alternative was a
