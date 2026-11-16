@@ -76,6 +76,7 @@ def main() -> int:
         # Element granularity: the bench compares element indices, not bytes.
         params["ABPV"] = 1
         params["BBPV"] = 1
+        params["R_SPLIT"] = int(os.environ.get("R_SPLIT", "1"))
         params["FAULT_FREEZE_B"] = int(os.environ.get("FAULT_FREEZE_B", "0"))
     if top == "l2_chain":
         params["K_BLOCK"] = kblock

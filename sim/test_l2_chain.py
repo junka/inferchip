@@ -29,6 +29,7 @@ K_BLOCK = int(os.environ.get("K_BLOCK", "16"))
 N_KB = int(os.environ.get("N_KB", "3"))
 N = int(os.environ.get("N_ARR", "2"))
 LD_WAYS = int(os.environ.get("LD_WAYS", "1"))
+R_SPLIT = int(os.environ.get("R_SPLIT", "1"))
 W_ACC = 32
 
 K = N_KB * K_BLOCK
@@ -54,12 +55,20 @@ def kv_vectors():
 
 
 def ref_matmul(a_vals, b_vals, j):
-    """Output tile for array j: [S rows][S cols].
+    """Output tile for array j.
 
-    GEMM: out[r][c] = sum_k A[r][k] * B_j[k][c]. The array is SxS and the
-    feeder presents A indexed by array row, so this is a full matmul against
-    the shared activations.
+    GEMM (R_SPLIT=1): S rows x S cols, out[r][c] = sum_k A[r][k] * B_j[k][c].
+    The array is SxS and A is indexed by array row, so this is a full matmul.
+
+    GEMV (R_SPLIT>1): ONE row. K is split across the first R rows of the array
+    and a_broadcast supplies the single activation vector to every segment, so
+    all S columns are dot products against A[0][:] -- the same activations for
+    every output column. Only one row is valid; the drain reports it and the
+    other S-1 rows must be ignored.
     """
+    if R_SPLIT > 1:
+        return [[sum(a_vals[0][k] * b_vals[j][c][k] for k in range(K))
+                 for c in range(S)]]
     return [[sum(a_vals[r][k] * b_vals[j][c][k] for k in range(K))
              for c in range(S)] for r in range(S)]
 
@@ -256,11 +265,13 @@ async def run_chain(dut, latency=1, gap=0, drain=True):
 
 
 def check_tiles(rows, a_vals, b_vals, tag=""):
+    # GEMV produces exactly one row per array; GEMM produces S.
+    n_rows = 1 if R_SPLIT > 1 else S
     for j in range(N):
-        assert len(rows[j]) == S, (
-            f"array {j} drained {len(rows[j])} rows, expected {S}{tag}")
+        assert len(rows[j]) == n_rows, (
+            f"array {j} drained {len(rows[j])} rows, expected {n_rows}{tag}")
         want = ref_matmul(a_vals, b_vals, j)
-        for r in range(S):
+        for r in range(n_rows):
             for c in range(S):
                 assert rows[j][r][c] == want[r][c], (
                     f"array {j} out[{r}][{c}]: got {rows[j][r][c]}, "

@@ -295,7 +295,21 @@ module tile_sram #(
     // with N_BUF=3, (run_kb+2) % 3 == (run_kb-1) % 3. A loader allowed two
     // blocks of lookahead therefore targets precisely the buffer the skew is
     // still draining. The information has to come from here.
-    wire needs_cur = (gk < N_KB * K_BLOCK);
+    // Scaled by R_SPLIT: in GEMV mode the array walks N_KB*K_BLOCK/R_SPLIT
+    // steps, because each step consumes R_SPLIT reduction indices across the
+    // segments. Checking against the UNSCALED total kept `needs_cur` true
+    // through the whole 2S-1 drain tail, where kb_idx has already run past
+    // N_KB-1 and names a k-block that does not exist.
+    //
+    // The consequence was a hang, not a wrong number, and only on a chain:
+    // the phantom block is never `kb_ready`, the mask filters it out as
+    // "nothing to protect", the feeder waits for data that will never be
+    // loaded, and the reduction stops with `active` high. Standalone GEMV
+    // benches never saw it because they never apply back-pressure.
+    //
+    // At R_SPLIT=1 the two expressions are identical, so every existing
+    // configuration is unchanged.
+    wire needs_cur = (gk < (N_KB * K_BLOCK) / R_SPLIT);
     wire needs_prv = (R_SPLIT == 1) &&
                      (addr_idx < S - 1) &&
                      (gk > addr_idx) &&

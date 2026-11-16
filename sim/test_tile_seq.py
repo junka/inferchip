@@ -32,6 +32,7 @@ LD_WAYS = int(os.environ.get("LD_WAYS", "1"))
 M = int(os.environ.get("LAYER_M", "8"))
 NN = int(os.environ.get("LAYER_N", "16"))
 K = int(os.environ.get("LAYER_K", "32"))
+R_SPLIT = int(os.environ.get("R_SPLIT", "1"))
 W_ACC = 32
 
 M_TILES = (M + S - 1) // S
@@ -65,8 +66,25 @@ def make_layer():
 
 
 def tile_expect(a, b, mt, nt, r, c):
-    """Expected out[r][c] for the array holding global column `col`."""
-    m = mt * S + r
+    """Expected out[r][c] for the array holding this tile's column `c`.
+
+    GEMM (R_SPLIT=1): the array is SxS, row r uses A row mt*S+r.
+
+    GEMV (R_SPLIT>1): the output tile is 1 x S. K is split across the first R
+    rows of the array and the activation vector is BROADCAST to every column,
+    so every output column is a dot product against the SAME A row -- and that
+    row is mt*S, not mt*S+r. Only r=0 is produced.
+
+    The distinction matters: a reference that indexes A by r passes GEMV only
+    because the test samples r=0. It would not notice the broadcast being
+    absent, which is the whole mechanism the split depends on.
+    """
+    if R_SPLIT > 1:
+        if r != 0:
+            return None          # not produced in GEMV mode
+        m = mt * S               # ONE activation row, shared by all columns
+    else:
+        m = mt * S + r
     n = nt * NARR * S + c
     if m >= M or n >= NN:
         return 0
@@ -289,6 +307,11 @@ async def test_every_tile_gets_its_own_data(dut):
         got = rows[0][0]
         assert got == want, (
             f"tile {idx} (mt={mt}, nt={nt}) out[0]: got {got}, want {want}")
+        # GEMV produces exactly one row; more means the accumulator was not
+        # cleared per tile or the drain reported stale rows.
+        if R_SPLIT > 1:
+            assert len(rows[0]) == 1, (
+                f"tile {idx}: GEMV drained {len(rows[0])} rows, expected 1")
         key = tuple(got)
         assert key not in seen, (
             f"tile {idx} produced the same row as an earlier tile: {key}. The "

@@ -104,8 +104,8 @@ results.
 
 ## 4. Verified configurations
 
-`make sim-chain` covers four; the matrix was also checked at S=4/8/16-class
-sizes, `N_ARR` 2/4, `LD_WAYS` 1/2, `N_KB` 1/3/4.
+`make sim-chain` covers five; the matrix was also checked at S=4/8/16-class
+sizes, `N_ARR` 2/4, `LD_WAYS` 1/2, `N_KB` 1/3/4, and `R_SPLIT` 1/2.
 
 Two configurations are **skipped by design**, and both skips are self-documented
 in the test rather than silently passing:
@@ -139,7 +139,60 @@ the bandwidth — 0.49 groups/cycle — because a captured group is a cycle behi
 the handshake. It appeared to fix the skew that was really the harness bug. The
 throughput test caught it immediately.
 
-## 6. Where this leaves the chain
+## 6. GEMV through the chain: a hang, not a wrong number
+
+`l2_chain` carried `R_SPLIT` from the day it was written and **it was never
+exercised at that level**. Batch-1 decode is a GEMV, so that is the design
+point's main workload going untested one layer above where it was verified.
+
+Driving it exposed a real defect in `tile_sram`:
+
+```systemverilog
+wire needs_cur = (gk < N_KB * K_BLOCK);        // wrong at R_SPLIT > 1
+```
+
+In GEMV the array walks `N_KB*K_BLOCK/R_SPLIT` steps, because each step covers
+`R_SPLIT` reduction indices across the segments. Checking against the unscaled
+total left `needs_cur` true through the whole `2S-1` drain tail, where `kb_idx`
+has already run past `N_KB-1` and names a k-block **that does not exist**.
+
+The consequence is a hang, not a bad number, and it only appears with
+back-pressure: the phantom block is never `kb_ready`, the read mask filters it
+out as "nothing to protect", and the feeder waits for data nobody will load
+while `active` stays high.
+
+**Standalone GEMV benches could not have found it.** They load every buffer
+before starting and never apply `kb_ready`, so the phantom block reads whatever
+is in the buffer and the run completes with plausible values. The defect is a
+property of the *pair*, which is the same lesson as the readiness deadlock in
+§2.
+
+The fix is one scaling term, and at `R_SPLIT=1` the two expressions are
+identical, so no existing configuration changes.
+
+Two harness consequences:
+
+- the bench's reference had to learn both output shapes. GEMM produces `S x S`;
+  GEMV produces **one** row, because K is split across the first R rows and the
+  activation vector is broadcast, so all S columns are dot products against the
+  same `A[mt*S]`. A GEMM-shaped reference passes GEMV only by accident if it
+  samples row 0.
+- a test asserting "every m-tile in GEMV gives the same answer" was written and
+  then **deleted**: at batch 1 there is exactly one m-tile, so its predicate is
+  vacuously true. A test that cannot fail is worse than no test.
+
+`make sim-chain` and `make sim-tiles` now each include an `R_SPLIT=2` run.
+
+### What GEMV does *not* support
+
+The layer sequencer walks m-tiles, but GEMV produces one output row per tile —
+the row at `mt*S`. With `M > S` it would therefore compute rows `0, S, 2S, ...`
+and silently skip every row in between. That is not a bug in the broadcast; it
+is a shape this mode does not implement, and batch-1 decode has exactly one
+m-tile, so it does not arise there. It is a limit to fix before GEMV is used
+for anything else, not a property to rely on.
+
+## 7. Where this leaves the chain
 
 The contract from `docs/chain.md` — L1 → L2 → device memory → DMA → host — is
 now real in RTL for the L2 → array segment. Still missing, in order:

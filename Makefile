@@ -127,6 +127,9 @@ sim-chain:
 	TOP=l2_chain TEST_MODULE=test_l2_chain ARRAY_S=8 K_BLOCK=32 N_KB=3 N_ARR=2 LD_WAYS=2 $(PY) sim/run_sim.py
 	TOP=l2_chain TEST_MODULE=test_l2_chain ARRAY_S=8 K_BLOCK=32 N_KB=4 N_ARR=2 LD_WAYS=2 $(PY) sim/run_sim.py
 	TOP=l2_chain TEST_MODULE=test_l2_chain ARRAY_S=4 K_BLOCK=16 N_KB=3 N_ARR=4 LD_WAYS=2 $(PY) sim/run_sim.py
+	# GEMV (batch-1 decode) through the whole chain. R_SPLIT was plumbed
+	# through l2_chain from the start and never exercised at this level.
+	TOP=l2_chain TEST_MODULE=test_l2_chain ARRAY_S=4 K_BLOCK=16 N_KB=2 N_ARR=2 R_SPLIT=2 $(PY) sim/run_sim.py
 
 # A whole layer. The first bench that runs MORE THAN ONE reduction, so it is
 # the first place tile geometry and per-tile state can be wrong.
@@ -135,6 +138,9 @@ sim-tiles:
 	TOP=tile_seq TEST_MODULE=test_tile_seq ARRAY_S=4 K_BLOCK=16 N_KB=2 N_ARR=2 LD_WAYS=2 LAYER_M=8 LAYER_N=16 LAYER_K=32 $(PY) sim/run_sim.py
 	TOP=tile_seq TEST_MODULE=test_tile_seq ARRAY_S=4 K_BLOCK=16 N_KB=2 N_ARR=2 LAYER_M=16 LAYER_N=32 LAYER_K=32 $(PY) sim/run_sim.py
 	TOP=tile_seq TEST_MODULE=test_tile_seq ARRAY_S=4 K_BLOCK=16 N_KB=2 N_ARR=2 LAYER_M=6 LAYER_N=12 LAYER_K=32 $(PY) sim/run_sim.py
+	# GEMV at the layer level, which is what batch-1 decode is. M <= S is the
+	# supported shape: one token, one m-tile, one output row per n-tile.
+	TOP=tile_seq TEST_MODULE=test_tile_seq ARRAY_S=4 K_BLOCK=16 N_KB=2 N_ARR=2 R_SPLIT=2 LAYER_M=4 LAYER_N=16 LAYER_K=32 $(PY) sim/run_sim.py
 
 # Does the tile test actually discriminate? Freezing b_base makes every n_tile
 # read column 0 and the test must fail. A test that cannot fail is not a test.
