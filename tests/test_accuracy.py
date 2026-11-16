@@ -1,0 +1,141 @@
+"""Tests for the quantised-GEMM accuracy chain.
+
+The design point's case for 4-bit is a bandwidth argument; this module is the
+arithmetic half. Three things to pin, and the second is the one that could
+invalidate the whole path:
+
+  1. the chain is wired correctly -- quantise, multiply, compare
+  2. FP4 loses roughly 6x the relative error of FP8, not 2x and not 100x
+  3. the E8M0 shared exponent costs something real over an exact block scale
+
+None of these is a claim about model quality. A per-layer GEMM error is not a
+network error; see the module docstring.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from model.accuracy import compare_schemes, gemm_error, quant_scheme
+from model.precision import FP4_E2M1, FP8_E4M3, FP16
+
+
+def test_quantiser_reproduces_the_e2m1_grid():
+    """Sanity: FP4 e2m1 has 8 magnitudes and the chain must land on them."""
+    x = np.array([[1.0, 2.0, 0.3, -0.7, 5.9, 0.02]])
+    q = quant_scheme(x, FP4_E2M1, "block", block=8)
+    # Every dequantised value must be (code * block_scale).
+    scale = q.ravel()[0] / 1.0  # first element quantises to 1.0 grid step
+    assert scale > 0
+    ratios = np.abs(q.ravel()) / scale
+    grid = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
+    for r in ratios:
+        assert np.min(np.abs(grid - r)) < 0.25, (
+            f"{r:.3f} is not near an e2m1 code")
+
+
+def test_a_wide_format_reproduces_the_reference_exactly():
+    """The wiring check: quantise, multiply, dequantise, compare.
+
+    Uses FP16 rather than FP8 on purpose. FP8 e4m3 has 3 mantissa bits, and
+    block scaling maps `amax` to `max_finite` (448), so small elements in a
+    block with a large maximum are pushed up the exponent range and lose
+    precision -- correct behaviour, but it makes FP8 a poor wiring test.
+
+    FP16 has 10 mantissa bits, so even after block scaling pushes the values
+    into a high binade the error is bounded at ~2^-10 of the block maximum.
+    The tolerance below is that bound, not a fitted number: 1e-3 is a little
+    over 2^-10 = 9.8e-4, and the measured value is 9.3e-5 because most of the
+    products land on smaller powers of two.
+    """
+    a = np.arange(1, 9, dtype=float).reshape(2, 4)
+    b = np.arange(1, 9, dtype=float).reshape(4, 2)
+    r = gemm_error(a, b, FP16, FP16, "block", 4)
+    assert r.rel_error < 1e-3, (
+        f"integer GEMM drifted to {r.rel_error:.2e}; that is worse than "
+        f"FP16's 2^-10 mantissa bound, so the scale/reshape path is suspect")
+    assert r.cosine == pytest.approx(1.0, abs=1e-6)
+
+
+def test_block_scaling_is_not_exact_even_at_wide_formats_for_small_values():
+    """A property worth pinning: block scaling trades small-value precision.
+
+    The scale is `amax / max_finite`, so the LARGEST element in a block uses
+    the full representable range and every other element is divided by a
+    scale set by that maximum. In FP8 e4m3 with `amax=8`, the value 1 lands at
+    56 in the scaled domain where the mantissa step is 4 -- so 1 is not
+    exactly representable even though 1 is an integer FP8 can hold.
+
+    That is the mechanism block scaling buys range with, and it is why outlier
+    handling matters more than the nominal format width.
+    """
+    a = np.arange(1, 9, dtype=float).reshape(2, 4)
+    b = np.arange(1, 9, dtype=float).reshape(4, 2)
+    r = gemm_error(a, b, FP8_E4M3, FP8_E4M3, "block", 4)
+    assert r.rel_error > 1e-6, (
+        "FP8 block-scaled on amax=8 should NOT be exact; if it is, the "
+        "scaling is not being applied")
+    assert r.rel_error < 0.1, (
+        f"{r.rel_error:.3f} is too large for a 3-mantissa-bit format")
+
+
+def test_fp4_costs_about_six_times_the_error_of_fp8():
+    """The quantitative claim, pinned so a regression cannot move it silently.
+
+    On outlier-bearing weights, FP4's relative error is ~6x FP8's. The bounds
+    are wide on purpose -- this asserts the ORDER OF MAGNITUDE, not a fitted
+    constant, because the exact ratio depends on the random draw.
+    """
+    rows = {r.bits: r for r in compare_schemes()}
+    fp8 = rows[8.0]
+    fp4 = rows[4.0]
+    ratio = fp4.rel_error / fp8.rel_error
+    assert 2.0 < ratio < 20.0, (
+        f"FP4/FP8 error ratio is {ratio:.1f}x; the published expectation for "
+        f"this shape is ~6x, so either the chain or the data changed")
+
+
+def test_finer_blocks_beat_coarser_blocks():
+    """Block 16 must beat block 32 on outlier-bearing data.
+
+    Outliers set a block's scale, so a block that contains one is coarse for
+    every other element in it. Halving the block halves how many elements pay
+    for each outlier. If this does not hold, the block scaling is not doing
+    what it claims.
+    """
+    rows = [r for r in compare_schemes() if r.bits == 4.0]
+    by_name = {r.name: r for r in rows}
+    b16 = by_name["both FP4, block 16"]
+    b32 = by_name["both FP4, block 32"]
+    assert b16.rel_error < b32.rel_error, (
+        f"block 16 ({b16.rel_error:.3e}) did not beat block 32 "
+        f"({b32.rel_error:.3e}); block scaling may not be applied")
+
+
+def test_e8m0_scale_costs_more_than_an_exact_scale():
+    """MXFP4's shared power-of-two exponent is not free.
+
+    An exact block scale is the quality upper bound; a power-of-two scale can
+    only be right at the top of a binade, so it is always somewhat too coarse.
+    The difference is small but real and must have the right sign.
+    """
+    rows = {r.name: r for r in compare_schemes()}
+    exact = rows["both FP4, block 32"]
+    mx = rows["both FP4, block 32, E8M0 scale (MXFP4)"]
+    assert mx.rel_error > exact.rel_error, (
+        "a power-of-two scale should never beat an exact one")
+
+
+def test_per_channel_is_worse_than_block_scaling_on_outliers():
+    """One scale per output column is coarser than one per 32 elements.
+
+    This is why microscopy (block scaling) replaced per-channel in the
+    literature, and it is a check that the two schemes are actually distinct
+    code paths rather than the same one under two names.
+    """
+    rows = {r.name: r for r in compare_schemes()}
+    ch = rows["both FP4, per-channel"]
+    blk = rows["both FP4, block 32"]
+    assert ch.rel_error > blk.rel_error, (
+        "per-channel should be coarser than block-32 on outlier data")

@@ -1,7 +1,7 @@
 PY ?= python3
 PYTEST ?= $(PY) -m pytest
 
-.PHONY: help budget area power cycles cycles-check edge-check sram-check timing sram-audit cache chain devmem capacity tps compete soc ladder hbm4 buy dp prefill gemv tma next synth synth-sky130 sim sim-tile sim-layer sim-reduce sim-gemv sim-gemv-e2e sim-ldways sim-abroadcast sim-multi sim-loader sim-chain sim-tiles sim-cache sim-cached sim-vl sim-vl-128 sim-all json test lint clean
+.PHONY: help budget area power cycles cycles-check edge-check sram-check timing sram-audit cache chain devmem capacity tps compete soc ladder hbm4 buy dp prefill gemv tma next accuracy synth synth-sky130 sim sim-tile sim-layer sim-reduce sim-gemv sim-gemv-e2e sim-ldways sim-abroadcast sim-multi sim-loader sim-chain sim-tiles sim-cache sim-cached sim-vl sim-vl-128 sim-all json test lint clean
 
 help:
 	@echo "infchip — stage 0 (model + spec)"
@@ -30,6 +30,7 @@ help:
 	@echo "  make gemv     GEMV datapath: gain, and the port-width wall"
 	@echo "  make tma      TMA-style load acceleration: what applies"
 	@echo "  make next     what to build next, ranked against one measure"
+	@echo "  make accuracy does 4-bit hold? quantised GEMM vs the exact one"
 	@echo "  make synth    Yosys synthesis: cell counts, MAC-area check"
 	@echo "  make synth-sky130  same, with real Sky130 cell areas"
 	@echo "  make sim      systolic-array RTL testbench (S=8)"
@@ -298,6 +299,12 @@ tma:
 # little. This ranks the options against the same measure.
 next:
 	$(PY) -m model.next_step
+
+# The arithmetic half of the 4-bit question. docs/hbm4-design-point.md §1e
+# argues 4-bit from bandwidth; this measures whether the numerics survive it.
+# Cheapest thing in the 4-bit project and the most likely to change the plan.
+accuracy:
+	$(PY) -m model.accuracy
 
 # Yosys synthesis: generic cell/transistor counts for a PE and small arrays.
 # Gives an independent estimate of area_power.mac_um2 (the largest cost term).
