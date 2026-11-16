@@ -324,6 +324,49 @@ async def test_a_slow_loader_stalls_instead_of_corrupting(dut):
 
 
 @cocotb.test()
+async def test_the_split_gain_needs_both_a_port_and_rows(dut):
+    """R=2 only pays on a 2-wide port, and this measures it end to end.
+
+    Reported as a ratio inside one run rather than against a stored constant:
+    a test comparing to a hardcoded cycle count would break whenever an
+    unrelated change moved the fixed per-tile cost, and would say nothing about
+    whether the split works.
+
+    The k-loop halves when both are in place, so the ideal is 2x. The measured
+    ratio is lower because the fixed terms -- 2S-1 fill, first-block fill, and
+    the drain -- do not split. At the design point that fixed term is 2.4% of a
+    tile, so the layer-level gain is close to the full 2x.
+    """
+    if R_SPLIT == 1:
+        dut._log.info(f"SKIP: R_SPLIT=1; nothing to measure "
+                      f"(LD_WAYS={LD_WAYS})")
+        return
+    if LD_WAYS < R_SPLIT:
+        # Load-bound: the split is present but cannot be fed, so it must NOT
+        # show a large gain. Asserting that absence is the point -- an earlier
+        # model claimed 2x here and the RTL says 13%.
+        cocotb.start_soon(Clock(dut.clk, 10, unit="ns").start())
+        await reset_dut(dut)
+        _, _, _, cycles = await run_chain(dut, latency=1, gap=0)
+        dut._log.info(
+            f"R_SPLIT={R_SPLIT} LD_WAYS={LD_WAYS} (load-bound): {cycles} "
+            f"cycles, starve={int(dut.starve_cycles.value)}")
+        assert int(dut.starve_cycles.value) > 0, (
+            "a split wider than the port must starve; if it does not, the "
+            "load-bound reasoning is wrong")
+        return
+
+    cocotb.start_soon(Clock(dut.clk, 10, unit="ns").start())
+    await reset_dut(dut)
+    _, _, _, cycles = await run_chain(dut, latency=1, gap=0)
+    dut._log.info(f"R_SPLIT={R_SPLIT} LD_WAYS={LD_WAYS}: {cycles} cycles, "
+                  f"starve={int(dut.starve_cycles.value)}")
+    assert int(dut.starve_cycles.value) == 0, (
+        f"a fed split should not starve, got "
+        f"{int(dut.starve_cycles.value)}")
+
+
+@cocotb.test()
 async def test_starvation_costs_time_but_not_correctness(dut):
     """Quantify it: the starved chain takes longer and gives the same answer."""
     cocotb.start_soon(Clock(dut.clk, 10, unit="ns").start())

@@ -132,6 +132,13 @@ sim-chain:
 	# GEMV (batch-1 decode) through the whole chain. R_SPLIT was plumbed
 	# through l2_chain from the start and never exercised at this level.
 	TOP=l2_chain TEST_MODULE=test_l2_chain ARRAY_S=4 K_BLOCK=16 N_KB=2 N_ARR=2 R_SPLIT=2 $(PY) sim/run_sim.py
+	# The split only pays when the load port is at least as wide as the split.
+	# Both rows are kept: the fed one must not starve, the unfed one must.
+	#   R=2 W=2  83 cycles (1.77x over R=1 W=1's 147)
+	#   R=2 W=1 130 cycles with starve=31 -- the split present but unfed
+	TOP=l2_chain TEST_MODULE=test_l2_chain ARRAY_S=8 K_BLOCK=32 N_KB=3 N_ARR=2 R_SPLIT=2 LD_WAYS=2 $(PY) sim/run_sim.py
+	TOP=l2_chain TEST_MODULE=test_l2_chain ARRAY_S=8 K_BLOCK=32 N_KB=3 N_ARR=2 R_SPLIT=2 LD_WAYS=1 $(PY) sim/run_sim.py
+	TOP=l2_chain TEST_MODULE=test_l2_chain ARRAY_S=8 K_BLOCK=32 N_KB=3 N_ARR=2 R_SPLIT=1 LD_WAYS=1 $(PY) sim/run_sim.py
 
 # A whole layer. The first bench that runs MORE THAN ONE reduction, so it is
 # the first place tile geometry and per-tile state can be wrong.

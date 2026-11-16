@@ -192,7 +192,42 @@ is a shape this mode does not implement, and batch-1 decode has exactly one
 m-tile, so it does not arise there. It is a limit to fix before GEMV is used
 for anything else, not a property to rely on.
 
-## 7. Where this leaves the chain
+## 7. The K-split, measured end to end
+
+`R_SPLIT` and `LD_WAYS` were each verified in isolation. Running them together
+in the chain gives the numbers the model has been predicting:
+
+| R_SPLIT | LD_WAYS | cycles | starve | note |
+|---|---|---|---|---|
+| 1 | 1 | 147 | 0 | baseline |
+| 1 | 2 | 131 | 0 | wider port only |
+| 2 | 1 | 130 | **31** | split present, **cannot be fed** |
+| **2** | **2** | **83** | 0 | **1.77x** |
+| 4 | 2 | 74 | 15 | still load-bound |
+| 4 | 4 | 51 | 0 | 2.88x |
+
+**R=2 on a narrower port is barely better than not splitting at all** (130 vs
+147), and `starve_cycles` says why: the array consumes a k-block in
+`K_BLOCK/R` cycles while the loader still needs `K_BLOCK/LD_WAYS` to fill one.
+
+The 1.77x is short of the 2.0x the k-loop alone would give, because the fixed
+per-tile terms do not split:
+
+```
+2S-1 fill (15) + first-block fill (16) + drain (8) = 39
+96 + 39 = 135   (measured 131)
+48 + 39 =  87   (measured  83)
+```
+
+Both are about 4 cycles high, which is the sequencer handshake — a fixed cost
+the tile model does not itemise. At the design point that fixed term is 2.4% of
+a tile, so a layer sees close to the full 2x.
+
+That last point is the one to carry forward: **this 1.77x is the small-config
+ratio.** The split's value grows with K relative to the fixed cost, so the
+design point gets more of it, not less.
+
+## 8. Where this leaves the chain
 
 The contract from `docs/chain.md` — L1 → L2 → device memory → DMA → host — is
 now real in RTL for the L2 → array segment. Still missing, in order:
