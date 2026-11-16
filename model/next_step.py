@@ -36,6 +36,7 @@ from dataclasses import dataclass
 from typing import Dict, List
 
 from .gemv import gemv_cycles_per_token
+from .throughput_target import l2_rate_under_split
 from .workload import build_moe_llm
 
 __all__ = [
@@ -273,6 +274,25 @@ def main() -> int:
     print(f"    3. 4-BIT MAC DATAPATH -- the big one, but it is a new multiplier")
     print(f"       and a new numeric contract, so it belongs after the memory")
     print(f"       path is sane.")
+
+    print("\n-- 4b. and the split depth is bounded by the L2 PORT, not DRAM --")
+    print(f"\n  Weight bytes per token are FIXED in R: at batch 1 there is one")
+    print(f"  m-tile, so each weight byte crosses L2->L1 exactly once whichever")
+    print(f"  way the reduction is split. A split moves the same bytes faster,")
+    print(f"  so the RATE rises with the speedup.")
+    print(f"\n  {'R':>3} {'B/cycle':>9} {'vs A100 L2':>11}  verdict")
+    for rr in (1, 2, 4):
+        row = l2_rate_under_split(rr)
+        v = "buildable" if row["buildable"] else "past a shipping L2"
+        print(f"  {rr:>3} {row['bytes_per_cycle']:>9.0f} "
+              f"{row['fraction_of_a100_l2']:>10.0%}  {v}")
+    print(f"\n  R=2 halves the margin docs/target.md called '2.6x below a")
+    print(f"  shipping part'; R=4 removes it. And PRECISION moves this too:")
+    print(f"  4-bit weights halve the rate, so '4-bit + R=2' is as comfortable")
+    print(f"  as 'int8 + R=1'. Precision and split depth are coupled through")
+    print(f"  the port, which the option table above does not show.")
+    print(f"\n  DRAM is not the constraint here: 8.2 TB/s is 5,467 B/cycle,")
+    print(f"  above every row.")
 
     print("\n-- 5. recommendation --")
     print(f"\n  Do 1 and 2 now. They are structural, they do not touch the")

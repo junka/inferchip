@@ -227,6 +227,32 @@ That last point is the one to carry forward: **this 1.77x is the small-config
 ratio.** The split's value grows with K relative to the fixed cost, so the
 design point gets more of it, not less.
 
+### The design point's real limit is the L2 PORT
+
+RTL says the split needs a load port at least as wide as the split. At the
+design point a 2-wide port per array is `2 x (128 + 128) = 512 B/cycle`, and
+28 arrays want **14,336 B/cycle**. That is not a supply ceiling — the SRAM
+audit's 10–16 TB/s is the arrays reading their *local* buffers, a different
+number.
+
+The constraint is the L2 port, and it is best expressed as **rate, not
+traffic**, because weight bytes per token are fixed in R: at batch 1 there is
+one m-tile, so each byte crosses L2→L1 once however the reduction is split.
+
+| R | B/cycle | B/cyc/mm² | vs A100 L2 | |
+|---|---|---|---|---|
+| 1 | 962 | 53.4 | 38% | buildable |
+| 2 | 1,924 | 106.9 | 76% | tight |
+| 4 | 3,848 | 213.8 | 153% | past a shipping L2 |
+
+So **R=2 halves the margin** `docs/target.md` called "2.6× below a shipping
+part", and **R=4 removes it**. Precision moves the same number: 4-bit weights
+halve the rate, so "4-bit + R=2" is as comfortable as "int8 + R=1". Precision
+and split depth are coupled through the port, which the option tables did not
+say.
+
+DRAM is not the wall — 8.2 TB/s is 5,467 B/cycle, above every row.
+
 ## 8. Where this leaves the chain
 
 The contract from `docs/chain.md` — L1 → L2 → device memory → DMA → host — is

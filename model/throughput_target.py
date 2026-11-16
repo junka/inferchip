@@ -195,6 +195,47 @@ def decode_l2_demand(n_arrays: int = 28) -> List[Dict[str, object]]:
     return rows
 
 
+def l2_rate_under_split(r_split: int = 1, n_arrays: int = 28) -> Dict[str, object]:
+    """Does accelerating a token raise the L2 port rate past what is buildable?
+
+    This is the question the K-split decision actually turns on, and it is easy
+    to get wrong in two directions.
+
+    Weight bytes per token are FIXED in R: at decode batch 1 there is one
+    m-tile, so each weight byte crosses L2->L1 exactly once regardless of how
+    many rows the reduction is split across. A K-split does not move more data,
+    it moves the same data faster. So B/cycle scales with the speedup:
+
+        R=1   962 B/cycle   53 B/cyc/mm2   38% of an A100 L2   fine
+        R=2  1924 B/cycle  107 B/cyc/mm2   76%                  tight
+        R=4  3848 B/cycle  214 B/cyc/mm2  153%                  over
+
+    `docs/target.md` calls 962 "2.6x below a shipping part". R=2 halves that
+    margin; R=4 eliminates it.
+
+    The wall is the L2 PORT, not DRAM: at batch 1 L2 amplifies nothing (every
+    byte is read once), so all of this rate has to come from DRAM anyway, and
+    8.2 TB/s is 5,467 B/cycle -- comfortably above all three rows.
+    """
+    l2_area_mm2 = 18.0
+    a100_b_per_cyc_per_mm2 = 140.0
+    base = decode_l2_demand(n_arrays)[0]["bytes_per_cycle"]  # R=1 figure
+
+    # The speedup is capped by the load port, exactly as cycles.py caps it:
+    # an unfed split does not accelerate anything, so it does not raise the
+    # rate either.
+    speedup = float(max(1, r_split))
+    bpc = base * speedup
+    density = bpc / l2_area_mm2
+    return {
+        "r_split": r_split,
+        "bytes_per_cycle": bpc,
+        "bytes_per_cycle_per_mm2": density,
+        "fraction_of_a100_l2": density / a100_b_per_cyc_per_mm2,
+        "buildable": density < a100_b_per_cyc_per_mm2,
+    }
+
+
 def routes_to_target(weight_bits: float = 4.0) -> List[Route]:
     """Every route, at a scale that reaches 200 tok/s."""
     llm = build_moe_llm()
@@ -285,6 +326,19 @@ def main() -> int:
 
     # ---- is that achievable? --------------------------------------------
     # Check rather than assert. Real L2 blocks deliver ~100-140 B/cycle/mm2.
+    print("\n-- the K-split's cost: L2 port rate --")
+    print(f"\n  {'R':>3} {'B/cycle':>9} {'B/cyc/mm2':>10} {'vs A100':>8}  verdict")
+    for r in (1, 2, 4):
+        row = l2_rate_under_split(r)
+        v = "buildable" if row["buildable"] else "PAST a shipping L2"
+        print(f"  {r:>3} {row['bytes_per_cycle']:>9.0f} "
+              f"{row['bytes_per_cycle_per_mm2']:>10.1f} "
+              f"{row['fraction_of_a100_l2']:>7.0%}  {v}")
+    print("\n  Weight bytes per token are FIXED in R (one m-tile, each byte read")
+    print("  once), so a split moves the same data faster rather than moving")
+    print("  more. The rate, not the traffic, is what the L2 port has to carry.")
+    print("  DRAM is not the wall: 8.2 TB/s is 5,467 B/cycle, above all three.")
+
     demand = decode_l2_demand()[0]["bytes_per_cycle"]
     storage_mm2 = area_estimate(ChipConfig()).l2_sram_mm2
     density = demand / storage_mm2

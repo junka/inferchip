@@ -109,3 +109,36 @@ def test_batching_is_deliberately_absent_from_the_routes():
     """Single-stream is a latency target; batching would be the wrong answer."""
     names = " ".join(r.name for r in routes_to_target()).lower()
     assert "batch" not in names
+
+
+# ---------------------------------------------------------------------------
+# The K-split's cost: L2 port rate, which scales with the speedup
+# ---------------------------------------------------------------------------
+
+def test_split_raises_the_l2_rate_in_proportion():
+    """Weight bytes per token are fixed in R; only the rate they cross at changes.
+
+    At decode batch 1 there is one m-tile, so each weight byte crosses L2->L1
+    exactly once. A K-split moves the same bytes faster, so B/cycle tracks the
+    speedup rather than the traffic.
+    """
+    from model.throughput_target import l2_rate_under_split
+    r1 = l2_rate_under_split(1)
+    r2 = l2_rate_under_split(2)
+    assert r2["bytes_per_cycle"] == pytest.approx(
+        2 * r1["bytes_per_cycle"], rel=1e-9)
+
+
+def test_r2_is_buildable_but_r4_is_not():
+    """The decision boundary, stated as a number instead of an adjective.
+
+    docs/target.md calls the R=1 rate "2.6x below a shipping part". Halving the
+    speedup halves that margin, so R=2 is tight and R=4 is past what an A100's
+    L2 sustains per square millimetre.
+    """
+    from model.throughput_target import l2_rate_under_split
+    assert l2_rate_under_split(1)["buildable"]
+    assert l2_rate_under_split(2)["buildable"]
+    assert not l2_rate_under_split(4)["buildable"]
+    # And R=2 must be the tight one, not the comfortable one.
+    assert l2_rate_under_split(2)["fraction_of_a100_l2"] > 0.6
