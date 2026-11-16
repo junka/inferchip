@@ -138,12 +138,16 @@ a simulated prefetch pipeline.
 
 Also missing:
 
-- **L2 has no RTL.** `tile_sram`, `l2_loader` and `tile_seq` all simulate, but
-  the memory they address is an abstract delayed model — `mem_base_a` and
-  `mem_base_b` point into nothing. Before this design has a memory *system*
-  rather than a memory *budget*, L2 needs a bank/buffer structure, a prefetch
-  engine, and an arbitration policy between 20–28 arrays competing for its read
-  ports. **Section 4 says which comes first, and it is not the banks.**
+- **L2 has no RTL *in the datapath*.** `rtl/l2_cache.sv` now exists and is
+  simulated (`make sim-cache`, `docs/l2-cache.md`), but it is a **measurement
+  block**, not the design: it has tags and eviction, which the two levels are
+  explicitly not supposed to have. It measures the upper bound on reuse, and
+  its counters are what a scratchpad scheduler must reproduce. The memory the
+  chain actually addresses is still an abstract delayed model — `mem_base_a`
+  and `mem_base_b` point into nothing. Before this is a memory *system* rather
+  than a *budget*, L2 needs a bank/buffer structure, a prefetch engine, and an
+  arbitration policy between 20–28 arrays. **Section 4 says which comes first,
+  and it is not the banks.**
 - **No conflict model.** `sram_port` charges a fixed bytes/cycle; real banking
   has conflicts and refresh.
 - **No prefetch-depth parameter.** `buffer_stages` now models *whether* load

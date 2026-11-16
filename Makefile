@@ -1,7 +1,7 @@
 PY ?= python3
 PYTEST ?= $(PY) -m pytest
 
-.PHONY: help budget area power cycles cycles-check edge-check sram-check timing sram-audit cache chain devmem capacity tps compete soc ladder hbm4 buy dp prefill gemv tma next synth synth-sky130 sim sim-tile sim-layer sim-reduce sim-gemv sim-gemv-e2e sim-ldways sim-abroadcast sim-multi sim-loader sim-chain sim-tiles sim-vl sim-vl-128 sim-all json test lint clean
+.PHONY: help budget area power cycles cycles-check edge-check sram-check timing sram-audit cache chain devmem capacity tps compete soc ladder hbm4 buy dp prefill gemv tma next synth synth-sky130 sim sim-tile sim-layer sim-reduce sim-gemv sim-gemv-e2e sim-ldways sim-abroadcast sim-multi sim-loader sim-chain sim-tiles sim-cache sim-vl sim-vl-128 sim-all json test lint clean
 
 help:
 	@echo "infchip — stage 0 (model + spec)"
@@ -44,6 +44,7 @@ help:
 	@echo "  make sim-loader L2->array loader: sequencing + triple buffering"
 	@echo "  make sim-chain  the whole chain: L2 -> loader -> arrays, end to end"
 	@echo "  make sim-tiles  a whole layer: every output tile, in sequence"
+	@echo "  make sim-cache  L2 hit rate in RTL, against the model's prediction"
 	@echo "  make gemv-b3  S=128 GEMV on b3 (needs 62 GB to verilate)"
 	@echo "  make sim-vl   Verilator C++ bench (S=8, scales to 128)"
 	@echo "  make sim-all  all RTL testbenches"
@@ -145,6 +146,23 @@ sim-tiles:
 	# operand differs. Auto picks the cheaper one per shape.
 	TOP=tile_seq TEST_MODULE=test_tile_seq ARRAY_S=4 K_BLOCK=16 N_KB=2 N_ARR=2 ORDER=1 LAYER_M=16 LAYER_N=16 LAYER_K=32 $(PY) sim/run_sim.py
 	TOP=tile_seq TEST_MODULE=test_tile_seq ARRAY_S=4 K_BLOCK=16 N_KB=2 N_ARR=2 ORDER=2 LAYER_M=16 LAYER_N=16 LAYER_K=32 $(PY) sim/run_sim.py
+
+# The L2 level, measured rather than modelled. It is a CACHE and the design's
+# position is that neither level should be one (docs/cache.md) -- so this
+# measures the UPPER BOUND reuse could give, which a scratchpad scheduler then
+# has to reproduce. LINES spans the "below the working set" and "above it"
+# regimes the model distinguishes.
+sim-cache:
+	TOP=l2_cache TEST_MODULE=test_l2_cache ARRAY_S=4 N_ARR=2 CACHE_LINES=2 $(PY) sim/run_sim.py
+	TOP=l2_cache TEST_MODULE=test_l2_cache ARRAY_S=4 N_ARR=2 CACHE_LINES=4 $(PY) sim/run_sim.py
+	TOP=l2_cache TEST_MODULE=test_l2_cache ARRAY_S=4 N_ARR=2 CACHE_LINES=8 $(PY) sim/run_sim.py
+	TOP=l2_cache TEST_MODULE=test_l2_cache ARRAY_S=4 N_ARR=2 CACHE_LINES=16 $(PY) sim/run_sim.py
+	TOP=l2_cache TEST_MODULE=test_l2_cache ARRAY_S=8 N_ARR=4 LD_WAYS=2 CACHE_LINES=8 $(PY) sim/run_sim.py
+
+# Does the response-hold logic discriminate? Dropping the response after one
+# cycle is the bug the hold test exists to catch.
+sim-cache-fault:
+	TOP=l2_cache TEST_MODULE=test_l2_cache ARRAY_S=4 N_ARR=2 CACHE_LINES=8 FAULT_DROP_RESPONSE=1 $(PY) sim/run_sim.py || true
 
 # Does the tile test actually discriminate? Freezing b_base makes every n_tile
 # read column 0 and the test must fail. A test that cannot fail is not a test.

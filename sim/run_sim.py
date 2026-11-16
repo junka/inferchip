@@ -40,7 +40,8 @@ def main() -> int:
                str(ROOT / "rtl/multi_array.sv"),
                str(ROOT / "rtl/l2_loader.sv"),
                str(ROOT / "rtl/l2_chain.sv"),
-               str(ROOT / "rtl/tile_seq.sv")]
+               str(ROOT / "rtl/tile_seq.sv"),
+               str(ROOT / "rtl/l2_cache.sv")]
     top = os.environ.get("TOP", "sys_array")
     kblock = int(os.environ.get("K_BLOCK", "16"))
     build_dir = ROOT / "sim" / "build" / f"{top}_s{side}"
@@ -48,7 +49,7 @@ def main() -> int:
 
     runner = get_runner(sim)
     params = {"S": side}
-    if top not in ("tile_sram", "a_broadcast", "l2_loader"):
+    if top not in ("tile_sram", "a_broadcast", "l2_loader", "l2_cache"):
         params["W_ACC"] = 32
     if top in ("array_tile", "array_layer", "tile_sram", "multi_array"):
         params["K_BLOCK"] = kblock
@@ -79,6 +80,12 @@ def main() -> int:
         params["R_SPLIT"] = int(os.environ.get("R_SPLIT", "1"))
         params["ORDER"] = int(os.environ.get("ORDER", "0"))
         params["FAULT_FREEZE_B"] = int(os.environ.get("FAULT_FREEZE_B", "0"))
+    if top == "l2_cache":
+        params["LD_WAYS"] = int(os.environ.get("LD_WAYS", "1"))
+        params["N"] = int(os.environ.get("N_ARR", "2"))
+        params["LINES"] = int(os.environ.get("CACHE_LINES", "8"))
+        params["FAULT_DROP_RESPONSE"] = int(
+            os.environ.get("FAULT_DROP_RESPONSE", "0"))
     if top == "l2_chain":
         params["K_BLOCK"] = kblock
         params["READY_CHECK"] = int(os.environ.get("READY_CHECK", "1"))
@@ -118,7 +125,8 @@ def main() -> int:
                              "multi_array": "test_multi_array",
                              "l2_loader": "test_l2_loader",
                              "l2_chain": "test_l2_chain",
-                             "tile_seq": "test_tile_seq"}.get(
+                             "tile_seq": "test_tile_seq",
+                             "l2_cache": "test_l2_cache"}.get(
                                  top, "test_sys_array"))
     # cocotb only turns failures into a non-zero exit under pytest; here the
     # runner returns normally even when a testcase failed, so a bare
@@ -136,6 +144,7 @@ def main() -> int:
                    "PORT_BYTES": os.environ.get("PORT_BYTES", "64"),
                    "LD_WAYS": os.environ.get("LD_WAYS", "1"),
                    "N_ARR": os.environ.get("N_ARR", "4"),
+                   "CACHE_LINES": os.environ.get("CACHE_LINES", "8"),
                    "PYTHONPATH": f"{USER_SITE}:{ROOT / 'sim'}:{ROOT}"},
     )
     try:
