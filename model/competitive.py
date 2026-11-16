@@ -79,13 +79,28 @@ class ReferencePart:
 
 
 def our_part(bw_gbs: float = 512.0, dram_gb: float = 128.0) -> ReferencePart:
-    """This design as it stands: 512 GB/s LPDDR5X, 128 GB, single die."""
+    """The LPDDR5X configuration: 512 GB/s, 128 GB, single die.
+
+    THIS IS DELIBERATELY NOT THE HBM4E DESIGN POINT, and passing bw_gbs=8200
+    here does not produce the HBM4E part -- it produces a wrong one. The area
+    and power terms come from `area_power.py`, which models an LPDDR PHY sized
+    from bandwidth; at 8.2 TB/s that gives 121 channels and a nonsense die of
+    742 W. HBM's PHY is four 2048-bit interfaces on the die edge and its memory
+    is in the package, neither of which this cost model represents.
+
+    So this comparison is honest only as "LPDDR5X variant versus shipping
+    parts". The HBM4E part's cost and power live in
+    `model/hbm4_design_point.py`, which accounts for the package separately.
+    Mixing the two -- an HBM bandwidth through an LPDDR cost model -- is the
+    error this docstring exists to prevent.
+    """
     cfg = ChipConfig(bw_gbs=bw_gbs, dram_gb=dram_gb)
     a = area_estimate(cfg)
     t = tdp_estimate(cfg, a.die_mm2_padded)
     c = cost_estimate(cfg, a.die_mm2_padded)
     dram_usd = dram_gb * sum(LPDDR_USD_PER_GB) / 2
     return ReferencePart(
+        # The name says LPDDR5X because the cost model does. See the docstring.
         name=f"ours ({bw_gbs:.0f} GB/s LPDDR5X)",
         tops=cfg.peak_tops, hbm_gb=dram_gb, bandwidth_tbs=bw_gbs / 1e3,
         tdp_w=t["tdp_w"], usd=c.silicon_usd + dram_usd)

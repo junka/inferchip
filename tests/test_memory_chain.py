@@ -113,3 +113,22 @@ def test_design_readiness_separates_built_from_blocked():
         if r["status"] == "BLOCKED":
             assert not r["blocked_by"].startswith("--"), (
                 f"{r['element']} is blocked but names no blocker")
+
+
+def test_decided_rows_match_the_actual_design_point():
+    """A stale row marked DECIDED is worse than a stale default.
+
+    The readiness table said "DECIDED 24 GB / 256 GB/s" long after both had been
+    replaced: 24 GB was 3.3 GB short once LLM and DiT were counted together, and
+    256 GB/s was the LPDDR5X interface that HBM4E replaced at 8.2 TB/s.
+
+    A default is visibly a parameter. A DECIDED row reads as settled state, so
+    it misleads in a way `= 256` in a signature does not.
+    """
+    rows = {r["element"]: r for r in design_readiness()}
+    cap = rows["DRAM capacity"]["value"]
+    bw = rows["DRAM bandwidth"]["value"]
+    assert "128" in cap, f"capacity row says {cap!r}; the decision was 128 GB"
+    assert "8.2" in bw, f"bandwidth row says {bw!r}; the decision was 8.2 TB/s"
+    assert "24 GB" not in cap and "256 GB/s" not in bw, (
+        "a superseded figure is back in a DECIDED row")

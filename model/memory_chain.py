@@ -268,12 +268,21 @@ def design_readiness() -> List[Dict[str, str]]:
         {"element": "L2 banking / prefetch depth", "status": "BLOCKED",
          "value": "--",
          "blocked_by": "scheduler model (what to prefetch, how far ahead)"},
+        # SUPERSEDED, and worth saying so rather than editing silently: this
+        # table said "DECIDED 24 GB / 256 GB/s" for a long time after both were
+        # replaced. 24 GB was 3.3 GB short once LLM and DiT were counted
+        # together (docs/capacity-plan.md); 256 GB/s was the LPDDR5X interface,
+        # replaced by HBM4E at 8.2 TB/s (docs/hbm4-design-point.md).
+        #
+        # A stale row marked DECIDED is worse than a stale default: a default
+        # is visibly a parameter, whereas this reads as settled state.
         {"element": "DRAM capacity", "status": "DECIDED",
-         "value": "24 GB",
-         "blocked_by": "-- (whole model at 4 bit is 19.1 GB)"},
+         "value": "128 GB",
+         "blocked_by": "-- (whole model at 4 bit is 19.1 GB; 128 GB leaves "
+                       "room for long context and future models)"},
         {"element": "DRAM bandwidth", "status": "DECIDED",
-         "value": "256 GB/s",
-         "blocked_by": "-- (capability; hierarchy needs 171 B/cyc max)"},
+         "value": "8.2 TB/s (HBM4E, 4 stacks)",
+         "blocked_by": "-- (superseded the 256 GB/s LPDDR5X interface)"},
         {"element": "DMA descriptors / engine", "status": "BLOCKED",
          "value": "--",
          "blocked_by": "L2 <-> DRAM transfer contract"},

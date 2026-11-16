@@ -315,14 +315,19 @@ def main() -> int:
     for r in decode_l2_demand():
         print(f"  {r['label']:<18} {r['bytes_per_cycle']:>9.1f} "
               f"{r['tb_per_s']:>7.2f} {r['m_tiles']:>8}")
-    print("\n  Every earlier section quoted 133 B/cycle. That is the PREFILL")
-    print("  figure, where 13 m-tiles amortise the weight slice over m. At")
-    print("  decode there is one m-tile, so every weight byte crosses L2->L1")
-    print("  once per token: 961 B/cycle, 1.44 TB/s -- 7x higher.")
-    print("\n  Decode is the HARDER case for L2, not the easier one. L2 still")
-    print("  amplifies nothing at batch 1 (each byte is read exactly once),")
-    print("  so it is a latency-hiding buffer only. But it must sustain")
-    print("  1.44 TB/s while doing so, which is a real spec for its banking.")
+    d1 = decode_l2_demand()[0]
+    pf = decode_l2_demand()[-1]
+    print(f"\n  Every earlier section quoted 133 B/cycle. That is the PREFILL")
+    print(f"  figure, where {pf['m_tiles']} m-tiles amortise the weight slice over")
+    print(f"  m. At decode there is ONE m-tile, so every weight byte crosses")
+    print(f"  L2->L1 once per token: {d1['bytes_per_cycle']:.0f} B/cycle, "
+          f"{d1['tb_per_s']:.2f} TB/s --")
+    print(f"  {d1['bytes_per_cycle']/pf['bytes_per_cycle']:.0f}x higher.")
+    print(f"\n  Decode is the HARDER case for L2, not the easier one. L2 still")
+    print(f"  amplifies nothing at batch 1 (each byte is read exactly once),")
+    print(f"  so it is a latency-hiding buffer only. But it must sustain")
+    print(f"  {d1['tb_per_s']:.2f} TB/s while doing so, which is a real spec for")
+    print(f"  its banking.")
 
     # ---- is that achievable? --------------------------------------------
     # Check rather than assert. Real L2 blocks deliver ~100-140 B/cycle/mm2.
@@ -344,7 +349,8 @@ def main() -> int:
     demand = decode_l2_demand()[0]["bytes_per_cycle"]
     storage_mm2 = area_estimate(ChipConfig()).l2_sram_mm2
     density = demand / storage_mm2
-    print(f"\n  Is 1.44 TB/s buildable over 64 MB? {demand:.0f} B/cycle")
+    print(f"\n  Is {demand*1.5e9/1e12:.2f} TB/s buildable over 64 MB? "
+          f"{demand:.0f} B/cycle")
     print(f"  across {storage_mm2:.0f} mm2 is {density:.0f} B/cycle/mm2. An A100 L2")
     print(f"  runs near 140, so this is {140 / density:.1f}x BELOW a shipping part --")
     print(f"  feasible, needing roughly {demand / 8:.0f} 64-bit banks. Port area is")
