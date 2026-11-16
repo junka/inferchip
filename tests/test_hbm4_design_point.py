@@ -10,6 +10,7 @@ import pytest
 
 from model.hbm4_design_point import (
     HBM4E, array_ceiling, bottleneck, decode_ceiling, design_point_summary,
+    memory_power_by_workload,
 )
 
 
@@ -93,3 +94,24 @@ def test_design_point_summary_is_sane():
 def test_200_tps_target_still_met():
     """The decision does not threaten the throughput target."""
     assert bottleneck(batch=1)["achievable"] > 200
+
+
+def test_decode_memory_bandwidth_is_far_below_the_interface():
+    """Decode does not stream the interface, and the power difference is 4x.
+
+    `power_estimate` charges cfg.bw_gbs -- the interface peak -- whatever the
+    workload. At the design point that is 429 W of memory power, against 200 W
+    for 8-bit decode and 100 W for 4-bit. The choice between the two is a
+    decision about what a TDP means, so both are reported rather than one being
+    baked into a constant.
+    """
+    w8 = memory_power_by_workload(8)
+    w4 = memory_power_by_workload(4)
+    assert w8["gbs_used"] < w8["gbs_peak"]
+    assert w8["memory_w"] < w8["peak_memory_w"] / 2
+    # Precision halves the bytes and therefore the power; it does not change
+    # cycles, because the array is MAC-bound at these shapes.
+    assert w4["gb_per_token"] == pytest.approx(w8["gb_per_token"] / 2, rel=1e-6)
+    assert w4["cycles_per_token"] == pytest.approx(
+        w8["cycles_per_token"], rel=1e-6)
+    assert w4["memory_w"] == pytest.approx(w8["memory_w"] / 2, rel=1e-6)

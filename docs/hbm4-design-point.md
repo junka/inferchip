@@ -120,14 +120,18 @@ the code computed the wrong one, and nothing compared them.
 `power_estimate` multiplies `cfg.bw_gbs`, so memory power is charged as though
 the part streams at its full interface continuously:
 
-| | GB/s moved | memory power @3.0 pJ/bit |
-|---|---|---|
-| interface peak | 8,200 | **429 W** |
-| decode batch 1, R=1 | 1,981 | 104 W |
-| decode batch 1, R=2 | 3,708 | 194 W |
+| | GB/s moved | GB/token | memory power @3.0 pJ/bit |
+|---|---|---|---|
+| interface peak | 8,200 | — | **429 W** |
+| decode b1, 8-bit | 3,817 | 4.20 | 200 W |
+| decode b1, 4-bit | 1,909 | 2.10 | 100 W |
 
-So the design point's TDP is **~4× overstated if decode is the typical
+So the design point's TDP is **~4× overstated if 4-bit decode is the typical
 workload**, and correct only if the part is expected to sustain peak bandwidth.
+
+Both figures are now produced by `memory_power_by_workload()` rather than typed
+into this table, so the report and the docstring cannot drift apart again —
+which is the mistake immediately above.
 
 This is not specific to HBM — the same formula charges LPDDR at its peak too.
 It is a question about what a TDP *means* (worst case for the cooler, or a

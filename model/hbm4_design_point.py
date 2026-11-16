@@ -131,6 +131,50 @@ def design_point_summary() -> Dict[str, object]:
     }
 
 
+def memory_power_by_workload(weight_bits: float = 4.0,
+                             batch: int = 1) -> Dict[str, object]:
+    """What the memory actually moves at the design point, and its power.
+
+    `power_estimate` charges `cfg.bw_gbs` -- the interface peak -- whatever the
+    workload is. That is the right number for a cooler sizing exercise and the
+    wrong one for "what does decode cost", and the two differ by 4x at the
+    design point:
+
+        interface peak      8,200 GB/s ->  429 W @ 3.0 pJ/bit
+        decode b1, 8-bit    3,817 GB/s ->  200 W
+        decode b1, 4-bit    1,909 GB/s ->  100 W
+
+    Stated as a function so the choice between "peak" and "traffic" is a
+    parameter of the analysis rather than a hidden assumption in a constant.
+    """
+    llm = build_moe_llm()
+    array = ArrayConfig(side=128)
+    tile = TileConfig(k_block=256, weight_bits=weight_bits, act_bits=8,
+                      load_ways=1)
+    cycles = bytes_ = 0.0
+    for layer in llm.decode_layers(batch=batch):
+        r = model_layer(layer.name, layer.m, layer.k, layer.n, array, tile, 28)
+        cycles += r.cycles.total_cycles
+        bytes_ += r.cycles.dram_bytes
+    seconds_per_token = cycles / (array.cycles_per_second)
+    gbs = bytes_ / seconds_per_token / 1e9
+    return {
+        "weight_bits": weight_bits,
+        "batch": batch,
+        "cycles_per_token": cycles,
+        "gb_per_token": bytes_ / 1e9,
+        "gbs_used": gbs,
+        "gbs_peak": HBM4E["bandwidth_tbs"] * 1000.0,
+        # Both terms `power_estimate` charges, at the same 3.0 pJ/bit:
+        # the DRAM traffic (with the 18% refresh/activate uplift) and the PHY.
+        # Counting only the first halves the answer -- caught by comparing
+        # against the hand calculation.
+        "memory_w": gbs * 1e9 * 8 * 3.0e-12 * 2.18,
+        "peak_memory_w": (HBM4E["bandwidth_tbs"] * 1e12 * 8
+                          * 3.0e-12 * 2.18),
+    }
+
+
 def main() -> int:
     llm = build_moe_llm()
     act = llm.active_params()
@@ -156,6 +200,20 @@ def main() -> int:
     print(f"  99.9% idle. At 8.2 TB/s the array binds first: memory could")
     print(f"  deliver {dram / arr1:.1f}x what the array can consume, so HBM4E")
     print(f"  would be starved at batch 1.")
+
+    print("\n-- 1b. what the memory actually moves, and its power --")
+    print(f"\n  `power_estimate` charges the interface PEAK whatever the")
+    print(f"  workload. At the design point that is {memory_power_by_workload(4)['peak_memory_w']:.0f} W of")
+    print(f"  memory power; what decode actually draws depends on precision:")
+    print(f"\n  {'precision':>10} {'GB/token':>10} {'GB/s':>8} {'mem W':>7}")
+    for wb in (8, 4):
+        w = memory_power_by_workload(wb)
+        print(f"  {wb:>9}-bit {w['gb_per_token']:>9.2f}G {w['gbs_used']:>8.0f} "
+              f"{w['memory_w']:>7.0f}")
+    print(f"\n  Both are far below the {memory_power_by_workload(4)['peak_memory_w']:.0f} W peak charge. Which one")
+    print(f"  belongs in a TDP is a decision about what TDP MEANS (cooler")
+    print(f"  sizing at worst case, or a workload-weighted average), not a")
+    print(f"  modelling convenience. Stated both ways rather than picked.")
 
     print("\n-- 2. why more arrays does not fix it --")
     print(f"\n  {'arrays':>7} {'batch':>6} {'tok/s':>7} {'DRAM needed':>12}")
