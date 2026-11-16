@@ -165,7 +165,41 @@ cycle a tile finishes, so the counter was never enabled. A measurement that
 reads zero because its enable is never true looks like good news and is worse
 than no measurement at all.
 
-## 5. Bugs this step found, in the order they appeared
+## 5. Where the layer's time actually goes
+
+After the cache work (`docs/l2-chain-cached.md` §6) made the memory level
+transparent, the remaining question was what still costs time. The answer is
+**not the loader's rate**: instrumented over a whole layer (M=16, N=16, 8
+tiles),
+
+```
+layer 545 cycles
+  loader active              280  (51%)
+  loader finished, array busy 265  (49%)
+  sequencer not busy            0
+```
+
+`can_issue` is high in **91.4%** of the loader's active cycles, `may_write` in
+100%, `outstanding < MAX_OUT` in 100%. The loader is not slow — it is **idle
+half the time**, and its active cycles already deliver ~1 group per cycle.
+
+The 265 idle cycles decompose per tile into ~26 + ~7:
+
+| term | per tile |
+|---|---|
+| loader finished, array still consuming its last k-block | ~26 |
+| drain handshake (`acc_drain` + state transitions) | ~7 |
+
+Nothing overlaps **across** tiles. The loader's buffers are triple-buffered
+*within* one reduction (`docs/rtl-feed.md`), but a tile cannot begin loading
+until the previous tile's reduction has fully finished and drained. Recovering
+the first term alone is **up to 208 of 545 cycles, 38%**.
+
+That is a per-tile ping-pong, and it is the next structural change: the tile
+sequencer would need to own two sets of operand buffers, or the loader would
+need to span a tile boundary. Both are real work, and neither is a parameter.
+
+## 6. Bugs this step found, in the order they appeared
 
 Each is a real defect, not a harness slip.
 
@@ -204,7 +238,7 @@ offset (`mt*S*K`), so tile 2 — the first tile on the second m-row — indexed 
 row 128 of an 8-row matrix and read zeros. The tile came out silently *empty*
 rather than wrong, which is why it looked like a sequencer problem.
 
-## 6. Where this leaves the design
+## 7. Where this leaves the design
 
 The RTL can now run a full layer for a single precision, single configuration,
 with a modelled memory. Remaining gaps in the order they will bite:
