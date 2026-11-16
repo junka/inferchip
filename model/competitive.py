@@ -233,6 +233,8 @@ def hbm_at_our_capacity(dram_gb: float = 128.0,
     }
 
 
+import math
+
 RETICLE_W_MM = 26.0
 RETICLE_H_MM = 33.0
 
@@ -251,23 +253,43 @@ def floorplan_fits_one_reticle(n_stacks: int, stack_side_mm: float,
     summed footprints and concluded "1.2 reticles", which is an area answer to
     a geometry question.
     """
+    # EVERY layout must place all n stacks. An earlier version's "flank
+    # column" was always 2 stacks wide and 2 tall regardless of n, so it
+    # reported the same 41 x 22 mm footprint for 4, 6 and 11 stacks -- a
+    # floorplan that does not contain the parts it is supposed to hold.
+    import math
+    rows = math.ceil(n_stacks / 4.0) if n_stacks > 4 else 1
+    per_row = math.ceil(n_stacks / rows)
     best = None
     for label, w, h in (
+            # all in one row
             ("one row", n_stacks * stack_side_mm + die_side_mm, stack_side_mm),
+            # two columns of stacks flanking the die, all n placed
             ("flank column", 2 * stack_side_mm + die_side_mm,
-             2 * stack_side_mm),
-            ("square", max(2 * stack_side_mm, die_side_mm),
-             2 * stack_side_mm + die_side_mm),
+             math.ceil(n_stacks / 2.0) * stack_side_mm),
+            # stacks in rows above and below the die
+            ("stacked rows", max(per_row * stack_side_mm, die_side_mm),
+             rows * stack_side_mm + die_side_mm),
     ):
         # Either orientation of the reticle.
         fits = ((w <= RETICLE_W_MM and h <= RETICLE_H_MM) or
                 (w <= RETICLE_H_MM and h <= RETICLE_W_MM))
-        # A layout that does not fit one reticle needs AT LEAST two, however
-        # small its area-derived ratio is: at 63 x 11 mm the area ratio is 0.8
-        # but both dimensions are wrong, so it still needs stitching.
-        rows = (w / RETICLE_W_MM) * (h / RETICLE_H_MM)
+        # The EXPOSURE COUNT, not a flag. Stitching runs along whichever axis
+        # is too long, so the number of exposures is
+        #     ceil(long_side / reticle_long_side) * ceil(short_side / reticle_short_side)
+        # in the better of the two orientations.
+        #
+        # An earlier version returned "1.0 if it fits else 2.0", which is a
+        # floor rather than a count: a 100 mm layout would also report 2 when it
+        # needs 4. docs/soc-hbm.md does this correctly (62 mm / 33 mm = 1.88 ->
+        # 2 columns), and the two agreed here only by coincidence.
+        def exposures(a: float, b: float) -> float:
+            long_side, short_side = max(a, b), min(a, b)
+            return (math.ceil(long_side / RETICLE_H_MM)
+                    * math.ceil(short_side / RETICLE_W_MM))
+        n = min(exposures(w, h), exposures(h, w))
         entry = {"layout": label, "w_mm": w, "h_mm": h, "fits_one": fits,
-                 "reticles_by_shape": 1.0 if fits else max(2.0, rows)}
+                 "reticles_by_shape": float(max(1, n))}
         if best is None or entry["reticles_by_shape"] < best["reticles_by_shape"]:
             best = entry
     return best

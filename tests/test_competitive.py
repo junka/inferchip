@@ -124,3 +124,34 @@ def test_hbm_would_close_most_of_the_decode_gap():
     hbm_tps = decode_rate(4.21, 4.0, h["tb_s"])
     b300_tps = decode_rate(4.21, 4.0, 8.0)
     assert hbm_tps / b300_tps > 0.85
+
+
+def test_exposure_count_grows_with_stack_count():
+    """A floorplan must place every stack, and more stacks need more exposures.
+
+    Two defects this pins, both found by comparing against docs/soc-hbm.md's
+    arithmetic rather than by running the code:
+
+      * the return value was "1.0 if it fits else 2.0", a floor rather than a
+        count -- a 100 mm layout would also report 2 when it needs 4;
+      * the "flank column" layout was always 2 x 2 stacks regardless of n, so
+        it reported the same 41 x 22 mm footprint for 4, 6 and 11 stacks. A
+        floorplan that does not contain its parts is not a floorplan.
+    """
+    import math
+    from model.competitive import floorplan_fits_one_reticle
+    die = math.sqrt(353.0)
+    four = floorplan_fits_one_reticle(4, 11.0, die)
+    eleven = floorplan_fits_one_reticle(11, 11.0, die)
+    for fp in (four, eleven):
+        assert fp["fits_one"] is False
+        assert fp["reticles_by_shape"] >= 2
+    assert eleven["reticles_by_shape"] > four["reticles_by_shape"], (
+        "11 stacks cannot need the same number of exposures as 4")
+    # Every layout must be big enough to hold n stacks.
+    for n in (4, 6, 11):
+        fp = floorplan_fits_one_reticle(n, 11.0, die)
+        area = fp["w_mm"] * fp["h_mm"]
+        assert area > n * 121.0 * 0.5, (
+            f"{n} stacks laid out in {fp['w_mm']:.0f} x {fp['h_mm']:.0f} mm "
+            f"cannot contain them")
