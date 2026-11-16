@@ -55,10 +55,10 @@ pass while the sequencer did nothing.
 Fault injection confirms test 1 discriminates: freezing `b_base` so every
 `n_tile` reads column 0 makes it fail immediately (`make sim-tiles-fault`).
 
-## 4. Measured against the model: the model is 48% optimistic
+## 4. Measured against the model: a missing 48%
 
-`model/cycles.py` charges `K + 2S - 1` per tile plus `S` for the output drain.
-Same configuration, model against RTL:
+`model/cycles.py` at the time of this measurement charged `K + 2S - 1` per tile
+plus `S` for the output drain. Same configuration, model against RTL:
 
 | M | N | tiles | model | RTL | model/tile | RTL/tile | gap/tile |
 |---|---|---|---|---|---|---|---|
@@ -87,8 +87,21 @@ a 256-cycle fill is 5% — so the model is closer to right there. But **tile
 count in the model is `m_tiles × n_tiles`**, and for short-K layers (attention!)
 tiles are numerous and short, which is exactly where this term dominates.
 
-The cycle model does not currently have this term at all. It is now measured, in
-RTL, at two layer sizes.
+**The model now charges it** (`TileConfig.load_ways`), so the table above is the
+*before* picture. Re-running the same comparison:
+
+| M | N | tiles | model | RTL | residual | per tile |
+|---|---|---|---|---|---|---|
+| 8 | 16 | 4 | 236 | 254 | 18 | 4.5 |
+| 16 | 32 | 16 | 944 | 1022 | 78 | 4.9 |
+
+The residual is the drain sequencing and launch handshake — the `~4.5` in the
+component table. It is **deliberately not added to the model**: it was measured
+at one value of S, and a constant fitted to a single point is worse than a
+documented gap. What would settle it is the same comparison at S=8 and S=16,
+where the term either stays ~4.5 (a sequencer constant) or scales with S (a
+systolic artefact). Until then the model is **~4.5 cycles per tile optimistic**,
+which at these shapes is 7%.
 
 ### A smaller overhead, also uncharged
 
