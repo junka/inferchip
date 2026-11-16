@@ -38,15 +38,19 @@ def test_single_array_cycle_count_is_exact_for_aligned_gemm():
     """M=N=K multiples of the array side and K-block: padding losses are zero.
 
     Compute cycles are still padded-execution + pipeline fill/drain: 2 m_tiles
-    x 2 n_tiles = 4 tiles, each paying 2*128-1 = 255 cycles of fill/drain.
+    x 2 n_tiles = 4 tiles, each paying 2*128-1 = 255 cycles of fill/drain, plus
+    the first-block fill each tile pays because the array cannot start until
+    k-block 0 has landed (measured in RTL, see model_layer).
     """
     a = ArrayConfig(side=128, clock_ghz=1.5)
     t = TileConfig(k_block=256)
     r = model_layer("t", 256, 512, 256, a, t, n_arrays=1)
     assert r.cycles.edge_cycles == pytest.approx(0)
     assert r.cycles.k_tail_cycles == pytest.approx(0)
-    # padded exec 2048 + pipeline 4*255 + output drain 4*128 (one row/cycle)
-    assert r.cycles.compute_cycles == pytest.approx(2048 + 4 * 255 + 4 * 128)
+    # padded exec 2048 + pipeline 4*255 + first-block fill 4*256 (k_block/ways)
+    # + output drain 4*128 (one row/cycle)
+    assert r.cycles.compute_cycles == pytest.approx(
+        2048 + 4 * 255 + 4 * 256 + 4 * 128)
 
 
 def test_useful_macs_is_the_real_gemm_size():
@@ -101,10 +105,11 @@ def test_sram_stall_when_feed_is_too_narrow():
     assert r_e.cycles.sram_stall_cycles == pytest.approx(0)
     assert r_h.cycles.sram_stall_cycles > 0
     # Half the feed doubles the padded execution; the stall is exactly the
-    # padded-execution time, i.e. compute minus the fixed pipeline and drain
-    # overheads.
+    # padded-execution time, i.e. compute minus the fixed overheads that do not
+    # scale with feed rate (pipeline fill, first-block fill, drain).
     padded = (r_e.cycles.compute_cycles
               - r_e.cycles.pipeline_stall_cycles
+              - r_e.cycles.first_fill_cycles
               - r_e.cycles.output_drain_cycles)
     assert r_h.cycles.sram_stall_cycles == pytest.approx(padded)
 
@@ -456,6 +461,7 @@ def test_sram_stall_uses_the_fractional_ratio():
     r = model_layer("t", 8, 32, 8, a, t, n_arrays=1)
     padded = (r.cycles.compute_cycles
               - r.cycles.pipeline_stall_cycles
+              - r.cycles.first_fill_cycles
               - r.cycles.output_drain_cycles
               - r.cycles.sram_stall_cycles)
     expected = padded * (256 / 170 - 1.0)

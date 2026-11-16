@@ -81,6 +81,9 @@ class TileConfig:
     act_bits: float = 16.0
     accum_bits: float = 32.0
     k_block: int = 256
+    # Reduction indices loaded per cycle (tile_sram's LD_WAYS). The first-block
+    # fill costs k_block/ways per tile, so this directly buys latency.
+    load_ways: int = 1
 
     @property
     def a_bpv(self) -> float:
@@ -117,6 +120,9 @@ class LayerCycles:
     dram_bytes: float
     pipeline_stall_cycles: float = 0.0
     output_drain_cycles: float = 0.0
+    # First-block fill, exposed at the start of every tile. Measured in RTL;
+    # it was missing from the model entirely. See model_layer.
+    first_fill_cycles: float = 0.0
 
     @property
     def macs_per_cycle_chip(self) -> int:
@@ -141,6 +147,7 @@ class LayerCycles:
             "k_tail": self.k_tail_cycles / t,
             "sram_stall": self.sram_stall_cycles / t,
             "pipeline": self.pipeline_stall_cycles / t,
+            "first_fill": self.first_fill_cycles / t,
             "output_drain": self.output_drain_cycles / t,
             "dram_stall": self.dram_stall_cycles / t,
         }
@@ -288,6 +295,34 @@ def model_layer(name: str, m: int, k: int, n: int,
     pipeline_stall = tiles_per_array * (2 * s - 1)
     compute_cycles += pipeline_stall
 
+    # ---- first-block fill, per tile (MEASURED, previously missing) --------
+    # The array cannot begin until k-block 0 is complete: l2_chain waits for
+    # kb_ready[0], which the loader raises after K_BLOCK/ways load cycles. That
+    # fill is fully exposed at the start of EVERY tile, because each tile is a
+    # fresh reduction that must reload from k=0.
+    #
+    # This term was absent and its absence is not small. Measured in RTL
+    # (make sim-tiles) at two layer sizes:
+    #
+    #   M=8  N=16  4 tiles: model 172, RTL 254  -> 20.5 cycles/tile extra
+    #   M=16 N=32 16 tiles: model 688, RTL 1022 -> 20.9 cycles/tile extra
+    #
+    # Of that ~20.5, K_BLOCK=16 is this fill and the rest is drain sequencing
+    # (charged separately below). The gap is identical per tile at both sizes,
+    # so it is a fixed per-tile cost rather than a scaling error -- which is
+    # what made it findable.
+    #
+    # It matters most where tiles are NUMEROUS and SHORT, i.e. short-K layers
+    # (attention). At the main design point (S=128, K_BLOCK=256, N_KB=20) a
+    # tile is ~5400 cycles and the fill is 5%, so the term is small there --
+    # but the model is used for attention too, where it is not.
+    #
+    # `ways` is the load width; LD_WAYS=2 halves this and is the reason the wide
+    # port exists.
+    ways = max(1, tile.load_ways)
+    first_fill = tiles_per_array * (k_blk / ways)
+    compute_cycles += first_fill
+
     # ---- output drain -----------------------------------------------------
     # Results leave the array one row per cycle (acc_drain.sv), so each S x S
     # output tile costs S cycles. Measured choice: one value/cycle would cost
@@ -362,6 +397,7 @@ def model_layer(name: str, m: int, k: int, n: int,
         k_blocks=k_blocks, dram_bytes=dram_bytes,
         pipeline_stall_cycles=pipeline_stall,
         output_drain_cycles=output_drain_cycles,
+        first_fill_cycles=first_fill,
     )
     return LayerResult(name=name, m=m, k=k, n=n, cycles=cyc,
                        seconds=total / array.cycles_per_second,
