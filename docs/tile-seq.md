@@ -192,12 +192,39 @@ The 265 idle cycles decompose per tile into ~26 + ~7:
 
 Nothing overlaps **across** tiles. The loader's buffers are triple-buffered
 *within* one reduction (`docs/rtl-feed.md`), but a tile cannot begin loading
-until the previous tile's reduction has fully finished and drained. Recovering
-the first term alone is **up to 208 of 545 cycles, 38%**.
+until the previous tile's reduction has fully finished and drained.
 
-That is a per-tile ping-pong, and it is the next structural change: the tile
-sequencer would need to own two sets of operand buffers, or the loader would
-need to span a tile boundary. Both are real work, and neither is a parameter.
+### But the size of that opportunity is a small-configuration artefact
+
+The headline 43% array idleness above is measured at **S=4, K_BLOCK=16**. The
+first-block fill is a fixed `K_BLOCK/ways` per tile while a tile is
+`N_KB*K_BLOCK + 2S - 1` cycles, so the ratio collapses as the design grows:
+
+| S | K_BLOCK | N_KB | ways | tile | fill | fill / tile |
+|---|---|---|---|---|---|---|
+| 4 | 16 | 2 | 1 | 39 | 16 | **41.0%** |
+| 8 | 32 | 4 | 1 | 143 | 32 | 22.4% |
+| 8 | 64 | 8 | 2 | 527 | 32 | 6.1% |
+| 128 | 256 | 20 | 1 | 5375 | 256 | 4.8% |
+| **128** | **256** | **20** | **2** | **5375** | **128** | **2.4%** |
+
+At the design point the overlap is worth **2.4%**, and at decode (1×2 tiles)
+there is barely a tile boundary to overlap across at all.
+
+Two further points that make this the wrong next step:
+
+- **The model already charges it.** `model/cycles.py` has had `first_fill`
+  since the earlier measurement, and it is what moved the decode ceiling from
+  974 to 910 tok/s. So this is a 2–5% *improvement on the model*, not a
+  correction to it — a different kind of win from the ones this project has
+  been finding.
+- **Decode is array-bound.** `make dp` puts the array at 910 tok/s with the
+  array itself the limit, so at 1×2 tiles per-tile overhead cannot be binding.
+
+So the 43% is real and the trace above is worth having, but it is **not a
+reason to restructure the tile boundary**. Recorded rather than built, and the
+next step should be chosen against the design point rather than against the
+harness configuration.
 
 ## 6. Bugs this step found, in the order they appeared
 
@@ -246,7 +273,7 @@ with a modelled memory. Remaining gaps in the order they will bite:
 | gap | why it matters |
 |---|---|
 | L2 itself | `mem_*` is still an abstract delayed model |
-| Operand reuse | the sequencer orders tiles so reuse is contiguous, but nothing caches A or B — measured, not assumed |
+| Operand reuse | the sequencer orders tiles so reuse is contiguous, but nothing caches A or B — and with a *fused* line a single layer has **zero** reuse (`docs/l2-chain-cached.md` §5) |
 | multi-layer chaining | layer `L+1` reads layer `L`'s output; C placement is undecided |
 | the 9–10% overhead | now measured, not modelled |
 | precision | one 8-bit datapath; fp16/fp8/fp4 are a numeric-contract project |
