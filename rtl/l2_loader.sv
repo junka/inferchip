@@ -58,21 +58,45 @@ module l2_loader #(
     input  wire                          start,       // begin loading a reduction
     input  wire [7:0]                    run_kb,      // k-block being streamed
     input  wire                          streaming,   // feeder active
+    // Bit i set = buffer i is being read by the feeder RIGHT NOW. Comes from
+    // tile_sram, because the skew phase is internal to it and the aliasing is
+    // exact ((run_kb + N_BUF-1) % N_BUF == (run_kb-1) % N_BUF). Deriving this
+    // from run_kb inside the loader is what the previous version did, and it
+    // permitted the one write that corrupts the reduction.
+    input  wire [2:0]                    rd_buf_mask,
     output wire                          load_done,   // every k-block written
 
     // ---- abstract memory -------------------------------------------------
     output reg  [15:0]                   mem_addr,    // absolute k index
     output reg                           mem_req,
     input  wire                          mem_valid,   // one group, in order
+    // The memory must HOLD `mem_valid` data until this is high. Without it the
+    // two sides can disagree about whether a group landed: the loader's
+    // `outstanding` counter only decrements on acceptance, so a memory that
+    // presented-and-dropped would leak the counter and the chain would hang
+    // with no request in flight and no error raised. This is a real valid/
+    // ready handshake, not an assumption about relative speeds.
+    output wire                          mem_ready,
     input  wire signed [8*S*LD_WAYS-1:0] mem_a,       // shared activations
     input  wire signed [8*S*LD_WAYS*N-1:0] mem_b,     // per-array weights
 
     // ---- feeder load port ------------------------------------------------
-    output reg                           ld_en,
-    output reg  [AW-1:0]                 ld_k,
-    output reg  [1:0]                    ld_buf_sel,
+    output wire                          ld_en,
+    output wire [AW-1:0]                 ld_k,
+    output wire [1:0]                    ld_buf_sel,
     output wire signed [8*S*LD_WAYS-1:0] ld_a_data,
     output wire signed [8*S*LD_WAYS*N-1:0] ld_b_data,
+
+    // ---- buffer readiness to the feeder ----------------------------------
+    // One bit per buffer. The feeder may only replay a k-block once this is
+    // high; the loader lowers it the cycle it begins overwriting that buffer
+    // and raises it when the k-block's last group lands.
+    //
+    // Without this the whole chain has no back-pressure: a loader that falls
+    // behind does not slow the array, it lets the array read a half-filled
+    // buffer. That failure is silent, which is why the readiness has to be an
+    // explicit contract rather than an assumption about relative speeds.
+    output wire [2:0]                    kb_ready,
 
     // ---- observability ---------------------------------------------------
     output reg  [31:0]                   collision_events,
@@ -94,31 +118,76 @@ module l2_loader #(
     reg [RNW-1:0] outstanding;
     reg [15:0]    req_addr;  // absolute k of the next request
 
-    wire [1:0] write_buf = wr_kb % N_BUF;
-    wire [1:0] read_buf  = run_kb % N_BUF;
+    // `wr_kb % N_BUF` is a modulo of a REGISTER by a non-power-of-two: a real
+    // divider, and the same mistake that was once this project's longest path
+    // (124 levels against 40 for a whole PE). A 2-bit counter advancing once
+    // per k-block produces the identical value with no arithmetic.
+    reg  [1:0] wr_buf;                 // buffer the loader is filling
+    wire [1:0] write_buf = wr_buf;
 
-    // Whether the loader may write another group.
+    // ---- the guard -------------------------------------------------------
+    // The rule is one sentence: **never write a buffer the feeder is reading
+    // right now.** Everything else -- lookahead depth, triple buffering, the
+    // skew -- is a consequence.
     //
-    // There is ONE condition, not two. The first version had `room` (a
-    // lookahead bound) and `collide` (a buffer-index check) as separate tests,
-    // and they could disagree: `room` compared k-block numbers while `collide`
-    // compared buffer indices, so a change in the feeder's position could make
-    // one true and the other false on the same cycle. Two independently
-    // written guards for one invariant is how a safety property ends up with a
-    // gap between them.
+    // Two earlier versions got it wrong, in opposite directions:
     //
-    // The invariant itself is the buffer index: never write the buffer being
-    // read. While the feeder has not started (`!streaming`) there is no reader
-    // and every buffer is writable, which is what lets the first blocks load.
+    //   v1  may_write = !streaming || (write_buf != read_buf)
+    //       Compared buffer INDICES against `run_kb`. But under skew the
+    //       feeder reads {run_kb, run_kb-1}, and with N_BUF=3 the loader's
+    //       legal target run_kb+2 aliases onto run_kb-1. The guard permitted
+    //       exactly the write that corrupts the reduction.
     //
-    // With N_BUF=3 that permits block i+1 and i+2 to be filled while i is read
-    // -- two blocks of lookahead, which is what triple buffering is for. An
-    // earlier `ahead < N_BUF-1` allowed only one and left the third buffer
-    // permanently unused; with N_KB=3 the loader stalled at wr_kb=2.
-    wire       may_write = !streaming || (write_buf != read_buf);
-    // Corruption monitor: did an ACTUAL WRITE land on the buffer being read?
+    //   v2  may_write = (wr_kb - run_kb) < N_BUF
+    //       Compared k-block NUMBERS, which fixes the alias but still only
+    //       knows about `run_kb` -- it cannot see that the skew is mid-drain.
+    //       Right for the wrong reason in GEMV, wrong in GEMM.
     //
-    // Three attempts got this wrong, all by comparing different instants:
+    // Both were the loader trying to *derive* the feeder's read set from a
+    // signal that does not contain it. The feeder exports `rd_buf_mask`
+    // instead, so this comparison is against physical truth and not an
+    // arithmetic echo of it.
+    wire       buf_free = !streaming ||
+                          ((rd_buf_mask & (3'd1 << write_buf)) == 3'd0);
+
+    // The lookahead is still bounded by the buffers available: while streaming,
+    // `may_write` alone would let the loader march forward forever if the
+    // feeder stalled, overwriting blocks it has already produced. `ahead`
+    // keeps the loader within the window the feeder can hold.
+    //
+    // N_BUF blocks, not N_BUF-1: with N_BUF=3 this allows two blocks of
+    // lookahead, which is what triple buffering is for. An `ahead < N_BUF-1`
+    // version allowed one and left the third buffer permanently unused (with
+    // N_KB=3 the loader stalled at wr_kb=2).
+    // ONE bound, always: the loader may be at most N_BUF k-blocks ahead of the
+    // block being streamed.
+    //
+    // This is physical capacity, not a policy. There are N_BUF buffers; a block
+    // N_BUF ahead of the reader aliases onto the reader's own buffer. During the
+    // initial fill (`!streaming`) `run_kb` is 0, which is where the feeder will
+    // start, so the same arithmetic sequences the fill: three blocks, then wait
+    // for the array to begin.
+    //
+    // Two earlier versions disagreed with each other here:
+    //   `!streaming ||` exemption  -> unbounded fill, silently overwrote blocks
+    //                                it had already reported ready
+    //   `!streaming ? wr_kb < N_KB` -> "fill everything before starting", which
+    //                                is impossible when N_KB > N_BUF and
+    //                                deadlocked at N_KB=4 (load_done never
+    //                                asserted). It also overwrote buffer 0 with
+    //                                block N_BUF when N_KB exceeded N_BUF, so
+    //                                the array read block 3 as if it were 0.
+    //
+    // The deadlock was not an RTL defect: a bench that never starts the feeder
+    // and expects N_KB > N_BUF blocks to load is asking for something the
+    // storage cannot hold.
+    wire [8:0] ahead     = {1'b0, wr_kb} - {1'b0, run_kb};
+    wire       in_window = (ahead < N_BUF);
+
+    wire       may_write = buf_free && in_window;
+    // Corruption monitor: did an ACTUAL WRITE land on a buffer being read?
+    //
+    // Three attempts got this wrong by comparing different instants:
     //   1. intent (write_buf == read_buf, both live) fired on legal writes
     //      that the guard had blocked
     //   2. w_buf_q vs w_kb_q % N_BUF -- the same expression by construction,
@@ -127,13 +196,20 @@ module l2_loader #(
     //      the feeder moves between the write and the check
     //
     // The question is about one instant: at the moment of the write, was the
-    // target buffer the one being read? So latch the read buffer AT WRITE
-    // TIME next to the written buffer, and compare those two.
+    // target buffer one the feeder was reading? So latch the feeder's read
+    // mask AT WRITE TIME alongside the buffer being written.
+    //
+    // This monitor is deliberately independent of the guard's expression: the
+    // guard decides whether to write, the monitor asks whether the write that
+    // actually happened was legal. If both used the same arithmetic, a wrongly
+    // written guard would also produce a wrongly written monitor and the
+    // counter would stay at zero forever -- which is exactly what attempt 2
+    // did.
     reg        w_en_q;
     reg [1:0]  w_buf_q;
-    reg [1:0]  w_read_buf_q;
+    reg [2:0]  w_mask_q;
 
-    wire collide = w_en_q && (w_buf_q == w_read_buf_q);
+    wire collide = w_en_q && w_mask_q[w_buf_q];
 
     // ---- what we can do this cycle ---------------------------------------
     wire can_issue  = active && may_write &&
@@ -151,6 +227,41 @@ module l2_loader #(
     wire can_accept = mem_valid && (outstanding != 0) && (wr_kb < N_KB) &&
                       may_write;
 
+    // ---- readiness reporting ---------------------------------------------
+    // One bit per buffer, raised when a k-block's LAST group lands and lowered
+    // when the loader starts refilling that buffer. This is what closes the
+    // loop: the feeder will not advance past a buffer until it is complete, so
+    // a loader that falls behind becomes a stall (visible, countable) instead
+    // of a silently truncated reduction.
+    //
+    // Note the bit must drop on the START of the next write into that buffer,
+    // not at the start of the k-block in general: the buffer is only unsafe
+    // once data is actually being overwritten.
+    reg [2:0] kb_ready_r;
+    assign kb_ready = kb_ready_r;
+
+    wire first_grp = (wr_idx == 16'd0);
+    wire last_grp  = (wr_idx + LD_WAYS >= K_BLOCK);
+
+    assign mem_ready   = can_accept;
+
+    // ---- the write is COMBINATIONAL, in the handshake cycle ---------------
+    // `ld_en`, `ld_k`/`ld_buf_sel` and `ld_a_data`/`ld_b_data` must describe
+    // the SAME group on the SAME cycle, and that cycle is the handshake.
+    //
+    // Registering all four "so they move together" was tried and cost half the
+    // bandwidth -- measured 0.49 groups/cycle -- because a captured group is a
+    // cycle behind the handshake, so the next one cannot be accepted until the
+    // capture drains. It appeared to fix an index/data skew that turned out to
+    // live in the testbench model (it sampled the handshake one cycle late), so
+    // the fix bought a harness bug at a real throughput price.
+    //
+    // Everything needed is already stable in the handshake cycle: `wr_idx` is
+    // the write position, `write_buf` the buffer, and `mem_a`/`mem_b` the
+    // payload the memory drives while `mem_valid` is high.
+    assign ld_en      = can_accept;
+    assign ld_k       = wr_idx[KBW-1:0];
+    assign ld_buf_sel = write_buf;
     assign ld_a_data  = mem_a;
     assign ld_b_data  = mem_b;
     assign load_done  = !active && (wr_kb >= N_KB);
@@ -159,29 +270,29 @@ module l2_loader #(
         if (!rst_n) begin
             wr_kb            <= 8'd0;
             wr_idx           <= 16'd0;
+            wr_buf           <= 2'd0;
             active           <= 1'b0;
             outstanding      <= {RNW{1'b0}};
             req_addr         <= BASE_K[15:0];
             mem_addr         <= 16'd0;
             mem_req          <= 1'b0;
-            ld_en            <= 1'b0;
-            ld_k             <= {AW{1'b0}};
-            ld_buf_sel       <= 2'd0;
             collision_events <= 32'd0;
             starve_events    <= 32'd0;
+            kb_ready_r       <= 3'd0;
             overflow_events  <= 32'd0;
             groups_loaded    <= 32'd0;
         end else begin
-            ld_en   <= 1'b0;
-            w_en_q  <= 1'b0;
-            mem_req <= 1'b0;
+            w_en_q     <= 1'b0;
+            mem_req    <= 1'b0;
 
             if (start) begin
                 wr_kb       <= 8'd0;
                 wr_idx      <= 16'd0;
+                wr_buf      <= 2'd0;
                 active      <= 1'b1;
                 outstanding <= {RNW{1'b0}};
                 req_addr    <= BASE_K[15:0];
+                kb_ready_r  <= 3'd0;
             end else if (active) begin
                 // ---- issue -------------------------------------------------
                 // Both of these can fire on the same cycle, so `outstanding`
@@ -196,18 +307,40 @@ module l2_loader #(
                 end
 
                 // ---- accept ------------------------------------------------
+                // `ld_en` must assert on the SAME cycle as `mem_ready`, and the
+                // data must be the same cycle's `mem_a`/`mem_b`.
+                //
+                // The first version registered `ld_en` (so it rose one cycle
+                // AFTER acceptance) while `ld_a_data`/`ld_b_data` were the live
+                // `mem_a`/`mem_b`. With a fast memory that looked correct:
+                // every cycle brought fresh data, so a one-cycle-late write
+                // still landed a plausible value. With a slow memory, which
+                // holds the same response across a stalled cycle, the array
+                // received the SAME group twice and the reduction silently
+                // dropped a k -- measured as `ld_k` running 0,1,2,3... while
+                // the data went 1,1,2,2,3,3...
+                //
+                // So `ld_en` is combinational now. There is no state that needs
+                // a cycle to settle: the write target comes from `wr_idx`, which
+                // is stable throughout the cycle the group is accepted.
                 if (can_accept) begin
-                    ld_en      <= 1'b1;
-                    w_en_q     <= 1'b1;
-                    w_buf_q      <= write_buf;
-                    w_read_buf_q <= streaming ? read_buf : 2'd3;
-                    ld_k       <= wr_idx[KBW-1:0];
-                    ld_buf_sel <= write_buf;
+                    w_en_q   <= 1'b1;
+                    w_buf_q  <= write_buf;
+                    w_mask_q <= rd_buf_mask;
                     groups_loaded <= groups_loaded + 32'd1;
+
+                    // `last_grp` wins over `first_grp`: a k-block that fits in
+                    // one group would otherwise clear its own ready bit.
+                    if (last_grp)
+                        kb_ready_r[write_buf] <= 1'b1;
+                    else if (first_grp)
+                        kb_ready_r[write_buf] <= 1'b0;
 
                     if (wr_idx + LD_WAYS >= K_BLOCK) begin
                         wr_idx <= 16'd0;
                         wr_kb  <= wr_kb + 8'd1;
+                        wr_buf <= (wr_buf == N_BUF[1:0] - 2'd1) ? 2'd0
+                                                                : wr_buf + 2'd1;
                     end else begin
                         wr_idx <= wr_idx + LD_WAYS;
                     end
