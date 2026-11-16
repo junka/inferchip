@@ -45,48 +45,69 @@ of the wrong thing.
 The bandwidth-delay product is the number that decides how much buffer a hop
 needs — not the bandwidth, and certainly not the capacity.
 
-At 256 GB/s and 100 ns, keeping DRAM busy needs **25 KB in flight**.
+At the 8.2 TB/s design point and 100 ns, keeping DRAM busy needs
+**801 KB in flight**.
 
 | Hop | Latency | Rate | In flight needed | Have | Ratio |
 |---|---|---|---|---|---|
-| DRAM → L2 | 100 ns | 256 GB/s | 25 KB | 64 MB | 2,621× |
-| L2 → local | 15 ns | 200 GB/s | 3 KB | 576 KB | 197× |
+| DRAM → L2 | 100 ns | 8,200 GB/s | 801 KB | 64 MB | 82× |
+| L2 → local | 15 ns | 2,880 GB/s | 42 KB | 576 KB | **14×** |
 
-Both ratios are enormous, and that is a useful negative result: **the 64 MB L2
-is not there to cover the delay.** It is there for reuse distance and prefetch
-depth — holding a weight tile across M-tiles, keeping activations on-die
-between fused layers. If you sized it by latency coverage alone you would build
-25 KB and be wrong for a different reason.
+Both ratios still exceed 1, and that is the useful negative result: **the 64 MB
+L2 is not there to cover the delay.** It is there for reuse distance and
+prefetch depth — holding a weight tile across M-tiles, keeping activations
+on-die between fused layers. Sized by latency coverage alone you would build
+801 KB and be wrong for a different reason.
 
-## 3. The real risk: chunk time vs latency
+> **These ratios were 2,621× and 197×.** Both rates were the LPDDR5X figures
+> (256 GB/s and 0.20 TB/s) long after the design point moved — the same stale
+> default that had `ArrayConfig.chip_dram_gbs` at 256 GB/s. Every ratio here is
+> `buffer / bandwidth_delay_product`, so all of them were inflated.
+>
+> The conclusion survives; the **L2→local margin does not survive comfortably**.
+> 14× against 197× means the local buffer is no longer obviously oversized, and
+> a slower local SRAM or a deeper L2 hop would eat what is left.
 
-What actually decides whether buffering is deep enough is how long one DRAM
-chunk takes compared to the latency you are trying to hide.
+## 3. The real risk: the prefetch window vs latency
 
-At the current schedule (1560 chunks, 20 arrays, S=128, K_BLOCK=256):
+What decides whether buffering is deep enough is how long a prefetched k-block
+has before the array needs it. At S=128, K_BLOCK=256, 1.5 GHz:
 
 | | |
 |---|---|
-| DRAM per chunk | **197 ns** |
-| compute per chunk | 183 ns |
-| bound by | **DRAM** |
-| refills in flight at N_BUF=3 | 2 |
-| latency budget | **394 ns** |
+| array consumes one k-block in | **171 ns** (256 cycles) |
+| N_BUF=3 permits 2 k-blocks of lookahead | **341 ns** |
+| bound by | compute |
 
-Sensitivity:
+| DRAM latency | vs window | verdict |
+|---|---|---|
+| 60 ns | 0.18× | fully hidden |
+| 100 ns | 0.29× | fully hidden |
+| 150 ns | 0.44× | fully hidden |
+| 200 ns | 0.59× | fully hidden |
+| 300 ns | 0.88× | fully hidden |
+| 400 ns | 1.17× | **EXPOSED — N_BUF would need to be 4** |
 
-| DRAM latency | vs chunk | refills needed | verdict |
-|---|---|---|---|
-| 60 ns | 3.3× | 1 | one refill covers it |
-| 100 ns | 2.0× | 1 | one refill covers it |
-| 150 ns | 1.3× | 1 | one refill covers it |
-| 200 ns | 1.0× | 2 | fine at N_BUF=3 |
-| 300 ns | 0.7× | 2 | fine at N_BUF=3 |
-| 400 ns | 0.5× | 3 | **EXPOSED — N_BUF would need to be 4** |
+So the triple buffer is adequate for LPDDR5X up to ~340 ns loaded latency and
+fails beyond. That is a real design margin — but it is one DRAM generation away
+from being wrong.
 
-So the triple buffer is adequate for LPDDR5X at up to ~300 ns loaded latency,
-and fails beyond 400 ns. That is a real design margin, not a guess — but it is
-one DRAM generation away from being wrong.
+### The method here was wrong, and only accidentally right before
+
+This section used to compare latency against `dram_cycles / chunks`: the
+layer's total DRAM time averaged over every chunk. At the 256 GB/s LPDDR5X
+configuration that was **197 ns per chunk** against 183 ns of compute — DRAM
+was the binding term, and its per-chunk time happened to be about the same as
+the array's consume time. So comparing latency to it *approximated* comparing
+latency to the window, and the ~300 ns conclusion was right by coincidence.
+
+When the design point moved to 8.2 TB/s the DRAM term collapsed to **6 ns per
+chunk** and the approximation broke completely: the table concluded that 60 ns
+of latency would need **11 buffers**, and 300 ns would need **51**.
+
+**The window is set by how fast the ARRAY consumes, not by how fast DRAM
+delivers on average.** A throughput average cannot answer a latency question,
+and it took a 32× change in one input to expose that.
 
 > **Why 100 ns is the default, not 45 ns.** LPDDR5X's unloaded latency is
 > ~45–60 ns. Under a random-access mix with refresh it is 100–150 ns. Using the

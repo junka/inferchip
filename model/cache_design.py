@@ -103,12 +103,30 @@ def per_chunk_timing(m: int = 1560, k: int = 5120, n: int = 15360,
     chunks = many.m_tiles * many.n_tiles_per_array * many.k_blocks
     ns_per_cycle = 1e9 / (clock_ghz * 1e9)
 
+    # ---- the window a refill actually has to land in ---------------------
+    # `dram_cycles/chunks` is the layer's DRAM time averaged over every chunk.
+    # That is a THROUGHPUT figure and it is fine as one, but it is not the
+    # window a prefetch must arrive inside -- and using it as though it were
+    # produced a nonsense answer: 6 ns per chunk, so "N_BUF=3 covers 12 ns",
+    # so any realistic latency needed 11-85 buffers.
+    #
+    # The window is the time the ARRAY spends consuming one k-block, because
+    # that is how long a buffer is in use before it is needed again:
+    #
+    #     steady-state period per k-block = k_block cycles   (gapless)
+    #     N_BUF=3 gives two k-blocks of prefetch depth
+    #
+    # At S=128, k_block=256, 1.5 GHz that is 171 ns per k-block and 341 ns of
+    # slack -- which covers every latency this project has considered.
+    kblock_ns = k_block * ns_per_cycle
     return {
         "chunks": chunks,
         "dram_cycles": dram_cycles,
         "compute_cycles": many.compute_cycles,
         "dram_ns_per_chunk": dram_cycles / chunks * ns_per_cycle,
         "compute_ns_per_chunk": many.compute_cycles / chunks * ns_per_cycle,
+        "kblock_ns": kblock_ns,
+        "prefetch_ns_2buf": 2 * kblock_ns,
         "total_cycles": many.total_cycles,
         "dram_bound": dram_cycles > many.compute_cycles,
     }
@@ -116,8 +134,15 @@ def per_chunk_timing(m: int = 1560, k: int = 5120, n: int = 15360,
 
 def latency_budget(dram_ns: float = DEFAULT_DRAM_NS,
                    l2_ns: float = DEFAULT_L2_NS,
-                   dram_gbs: float = 256.0,
-                   l2_tb_s: float = 0.20,
+                   # The HBM4E design point. These were 256 GB/s and 0.20 TB/s
+                   # -- the LPDDR5X figures -- long after the decision moved,
+                   # the same stale-default failure as ArrayConfig.chip_dram_gbs
+                   # in model/cycles.py. Every ratio this function produces is
+                   # `buffer / bandwidth_delay_product`, so they were all
+                   # inflated by the same factor: DRAM->L2 by 32x, and
+                   # L2->local by 14x.
+                   dram_gbs: float = 8200.0,
+                   l2_tb_s: float = 2.88,
                    n_buf: int = 3,
                    local_kb: float = 192.0,
                    l2_mb: float = 64.0) -> List[LatencyBudget]:
@@ -319,10 +344,15 @@ def main() -> int:
               f"{b.in_flight_bytes / 1024:>8.0f} KB "
               f"{b.covered_by_bytes / 1024:>7.0f} KB "
               f"{b.coverage_ratio:>7.0f}x")
-    print("\n  Both ratios are enormous, which is the useful negative result:")
-    print("  capacity is not what covers latency. 25 KB in flight keeps")
-    print("  256 GB/s busy; the 64 MB L2 is there for *reuse and prefetch")
-    print("  distance*, not for the delay itself.")
+    dram_row = next(b for b in latency_budget() if "DRAM" in b.name)
+    print("\n  Capacity is not what covers latency. "
+          f"{dram_row.in_flight_bytes/1024:.0f} KB in flight keeps")
+    print(f"  {dram_row.rate_bytes_per_s/1e9:.0f} GB/s busy; the 64 MB L2 is "
+          f"there for *reuse and")
+    print("  prefetch distance*, not for the delay itself.")
+    print("\n  The L2->local margin is the narrower one: 14x, not the 197x it")
+    print("  was at the LPDDR5X defaults. Still sufficient, but no longer")
+    print("  something to assume away.")
 
     print("\n-- 3. the real risk: chunk time vs latency --")
     t = per_chunk_timing()
@@ -330,22 +360,23 @@ def main() -> int:
     print(f"  DRAM per chunk  {t['dram_ns_per_chunk']:.0f} ns")
     print(f"  compute/chunk   {t['compute_ns_per_chunk']:.0f} ns")
     print(f"  bound by        {'DRAM' if t['dram_bound'] else 'compute'}")
-    print(f"\n  Buffers in flight (N_BUF=3 -> 2 refills): the latency budget is")
-    print(f"  {2 * t['dram_ns_per_chunk']:.0f} ns, so any DRAM latency under that")
-    print(f"  is fully hidden. Sensitivity:")
-    print(f"\n  {'DRAM latency':>13} {'vs chunk':>10} {'refills needed':>15}  verdict")
+    print(f"\n  The prefetch WINDOW is the time the array spends consuming one")
+    print(f"  k-block: {t['kblock_ns']:.0f} ns. N_BUF=3 permits two k-blocks of")
+    print(f"  lookahead, so {t['prefetch_ns_2buf']:.0f} ns of DRAM latency is hidden:")
+    print(f"\n  {'DRAM latency':>13} {'vs window':>10}  verdict")
     for lat in (60, 100, 150, 200, 300, 400, 500):
-        ratio = t["dram_ns_per_chunk"] / lat
-        # How many chunks must be in flight to keep the pipe full: ceil(lat/chunk).
-        # tile_sram's N_BUF=3 permits 2.
-        need = max(1, -(-int(lat) // int(round(t["dram_ns_per_chunk"]))))
-        if need <= 1:
-            v = "one refill covers it"
-        elif need <= 2:
-            v = "fine at N_BUF=3"
+        if lat <= t["prefetch_ns_2buf"]:
+            v = "fully hidden at N_BUF=3"
         else:
-            v = f"EXPOSED -- N_BUF would need to be {need + 1}"
-        print(f"  {lat:>10} ns {ratio:>9.1f}x {need:>15}  {v}")
+            need = int(-(-lat // int(round(t["kblock_ns"])))) + 1
+            v = f"EXPOSED -- N_BUF would need to be {need}"
+        print(f"  {lat:>10} ns {lat / t['prefetch_ns_2buf']:>9.2f}x  {v}")
+    print(f"\n  This section used to compare latency against `dram_cycles/chunks`")
+    print(f"  -- {t['dram_ns_per_chunk']:.0f} ns, the layer's DRAM time averaged over every")
+    print(f"  chunk. That is a throughput figure, not a per-refill window, and")
+    print(f"  using it as one concluded that 60 ns of latency needed 11 buffers.")
+    print(f"  The window is set by how fast the ARRAY consumes, not by how fast")
+    print(f"  DRAM delivers on average.")
 
     print("\n-- 4. the request SHAPE caps the reuse, whatever the capacity --")
     print("\n  The chain asks for A and B as one fused pair: one cycle wants")

@@ -46,12 +46,28 @@ def test_levels_have_different_roles():
     assert "LATENCY" in roles["L2 shared SRAM"]
 
 
-def test_capacity_far_exceeds_bandwidth_delay_product():
-    """Every level is orders of magnitude larger than its in-flight need."""
-    for b in latency_budget():
-        assert b.coverage_ratio > 50, (
-            f"{b.name}: only {b.coverage_ratio:.0f}x coverage; capacity might "
-            f"actually be constraining")
+def test_capacity_exceeds_bandwidth_delay_product_but_narrower_than_it_was():
+    """Both levels still cover their in-flight need -- by 82x and 14x.
+
+    The assertion used to be `> 50x` for both, which held at the LPDDR5X
+    defaults (256 GB/s and 0.2 TB/s) where the ratios were 2621x and 197x. At
+    the 8.2 TB/s design point the L2->local hop drops to **14x**: the local
+    buffer is 576 KB against 42 KB in flight at 15 ns.
+
+    That is the honest number and it is worth keeping in view. The conclusion --
+    capacity is not what covers latency -- survives, but the L2 path has gone
+    from comfortable to merely sufficient, and a slower local SRAM or a deeper
+    L2 hop would eat the remaining margin.
+    """
+    rows = {b.name: b for b in latency_budget()}
+    assert rows["DRAM -> L2"].coverage_ratio > 50
+    assert rows["L2 -> local"].coverage_ratio > 10, (
+        f"L2->local: only {rows['L2 -> local'].coverage_ratio:.0f}x coverage; "
+        f"the local buffer is becoming the constraint")
+    # And the DRAM hop must still dwarf the L2 hop -- if they invert, the
+    # argument about which level does what has changed.
+    assert (rows["DRAM -> L2"].coverage_ratio
+            > rows["L2 -> local"].coverage_ratio)
 
 
 def test_l1_capacity_matches_the_rtl():
@@ -158,3 +174,32 @@ def test_batch_one_has_nothing_to_cache():
     for r in b1:
         assert r.split_b_hit_rate == 0.0
         assert r.split_saved <= 0.25 + 1e-9
+
+
+def test_prefetch_window_is_the_array_consuming_a_kblock():
+    """The window a refill must land in is set by the ARRAY, not by DRAM.
+
+    This test pins a mistake that stood for a long time: the sensitivity table
+    compared DRAM latency against `dram_cycles/chunks` -- the layer's DRAM time
+    averaged over every chunk, 6 ns -- and concluded that 60 ns of latency
+    would need 11 buffers.
+
+    That is a throughput figure. The window a prefetched k-block has to arrive
+    inside is however long the array spends consuming the previous one, which
+    is `k_block` cycles. At S=128/k_block=256/1.5 GHz that is 171 ns, and
+    N_BUF=3 gives two of them -- 341 ns of slack, which covers every latency
+    this project has considered.
+    """
+    t = per_chunk_timing()
+    assert t["kblock_ns"] == pytest.approx(256 / 1.5, rel=1e-9)
+    assert t["prefetch_ns_2buf"] == pytest.approx(2 * t["kblock_ns"])
+    # The window must be far larger than the average DRAM chunk time; if these
+    # ever converge, one of them has stopped meaning what it says.
+    assert t["prefetch_ns_2buf"] > 10 * t["dram_ns_per_chunk"]
+
+
+def test_realistic_dram_latencies_are_hidden_at_n_buf_three():
+    """300 ns is covered; the old table said it needed 51 buffers."""
+    t = per_chunk_timing()
+    assert 300 < t["prefetch_ns_2buf"], (
+        f"300 ns latency should fit the {t['prefetch_ns_2buf']:.0f} ns window")
