@@ -39,7 +39,6 @@ module l2_chain #(
     parameter int AW      = 8,
     parameter int R_SPLIT = 1,
     parameter int LD_WAYS = 1,
-    parameter int BASE_K  = 0,
     parameter int MAX_OUT = 4,
     // Fault injection: forcing this to 0 disables the load back-pressure. The
     // slow-memory test MUST then fail; if it passes, the test proves nothing.
@@ -50,10 +49,17 @@ module l2_chain #(
 
     // ---- control ---------------------------------------------------------
     input  wire                          start,
+    // Where this reduction's A and B start. Two ports because a layer walks
+    // many output tiles and each tile's A and B live at unrelated addresses;
+    // see l2_loader.
+    input  wire [23:0]                   base_a,
+    input  wire [23:0]                   base_b,
     output wire                          all_done,
 
     // ---- abstract L2 -----------------------------------------------------
     output wire [15:0]                   mem_addr,
+    output wire [23:0]                   mem_base_a,
+    output wire [23:0]                   mem_base_b,
     output wire                          mem_req,
     input  wire                          mem_valid,
     output wire                          mem_ready,
@@ -71,8 +77,13 @@ module l2_chain #(
     output wire [31:0]                   starve_cycles,
     output wire [31:0]                   collision_events,
     output wire                          lockstep_error,
-    // First reduction finished and the arrays have drained, so `start` may
-    // pulse again without reloading from block 0.
+    // One pulse when a reduction's last k-block has been consumed. The caller
+    // drains, then may pulse `start` again -- `start` is only accepted outside
+    // a reduction.
+    output wire                          reduce_done,
+    // A reduction is in progress (from `start` until `reduce_done`).
+    output wire                          busy,
+    // Ready for a new `start`.
     output wire                          idle
 );
 
@@ -92,6 +103,7 @@ module l2_chain #(
     // is about to read, because busy is low while the first block loads.
     wire streaming = (rd_buf_mask != 3'd0);
 
+    // ---- reduction sequencer ----------------------------------------------
     // The array may only start once the FIRST k-block is complete -- not once
     // everything is loaded. Waiting for `load_done` would serialise the whole
     // reduction (load all, then compute) and make triple buffering pointless;
@@ -100,40 +112,76 @@ module l2_chain #(
     //
     // Block 0 lands in buffer 0, so `kb_ready[0]` is exactly "the array may
     // begin".
+    //
+    // WHY THIS IS A STATE MACHINE AND NOT A FLAG
+    // One layer is many output tiles, so this block must run back-to-back
+    // reductions. The earlier version was two flags (`armed_q`, `started_q`),
+    // and it had a race that only appears on the SECOND reduction: `start` was
+    // accepted while `armed_q` was waiting for the first block, so `arr_start`
+    // could fire on the PREVIOUS reduction's `first_ready` -- starting the
+    // array on stale buffers. Nothing tests that until something issues two
+    // reductions, which is exactly what a tile sequencer does.
+    //
+    // So `start` is only accepted in IDLE. Outside IDLE it is ignored, which is
+    // an explicit contract rather than a timing coincidence.
+    localparam [1:0] ST_IDLE  = 2'd0,
+                     ST_FIRST = 2'd1,   // waiting for k-block 0
+                     ST_RUN   = 2'd2,   // array streaming
+                     ST_DONE  = 2'd3;   // all_done seen; one pulse
+
+    reg [1:0] st_q;
+    reg       reduce_done_q;
+
+    // Only meaningful inside ST_FIRST/ST_RUN; `kb_ready[0]` is high from the
+    // previous reduction until the loader clears it, which is why the state
+    // machine waits a cycle after `start` before looking at it.
     wire first_ready = kb_ready[0];
-    reg  armed_q;     // a start has been requested and not yet issued
-    reg  started_q;   // the array has been started at least once
 
     always @(posedge clk) begin
         if (!rst_n) begin
-            armed_q   <= 1'b0;
-            started_q <= 1'b0;
-        end else if (start && !started_q) begin
-            armed_q <= 1'b1;
-        end else if (armed_q && first_ready) begin
-            armed_q   <= 1'b0;
-            started_q <= 1'b1;
-        end else if (start) begin
-            // Restart: reload from block 0.
-            armed_q   <= 1'b1;
-            started_q <= 1'b0;
+            st_q          <= ST_IDLE;
+            reduce_done_q <= 1'b0;
+        end else begin
+            reduce_done_q <= 1'b0;
+            case (st_q)
+                ST_IDLE:
+                    if (start)
+                        st_q <= ST_FIRST;
+                ST_FIRST:
+                    if (first_ready)
+                        st_q <= ST_RUN;
+                ST_RUN:
+                    if (all_done)
+                        st_q <= ST_DONE;
+                default: begin             // ST_DONE
+                    reduce_done_q <= 1'b1;
+                    st_q          <= ST_IDLE;
+                end
+            endcase
         end
     end
 
-    wire arr_start = armed_q && first_ready;
+    // One cycle in ST_FIRST. `start` sets ST_FIRST at the end of its own cycle,
+    // and the loader clears `kb_ready` in that same cycle, so checking the bit
+    // here can only see this reduction's block 0.
+    wire arr_start = (st_q == ST_FIRST) && first_ready;
 
     l2_loader #(
         .S(S), .K_BLOCK(K_BLOCK), .N_KB(N_KB), .N(N), .AW(AW),
-        .LD_WAYS(LD_WAYS), .BASE_K(BASE_K), .MAX_OUT(MAX_OUT)
+        .LD_WAYS(LD_WAYS), .MAX_OUT(MAX_OUT)
     ) u_ld (
         .clk              (clk),
         .rst_n            (rst_n),
         .start            (start),
+        .base_a           (base_a),
+        .base_b           (base_b),
         .run_kb           (ld_kb),
         .streaming        (streaming),
         .rd_buf_mask      (rd_buf_mask),
         .load_done        (load_done),
         .mem_addr         (mem_addr),
+        .mem_base_a       (mem_base_a),
+        .mem_base_b       (mem_base_b),
         .mem_req          (mem_req),
         .mem_valid        (mem_valid),
         .mem_ready        (mem_ready),
@@ -181,7 +229,9 @@ module l2_chain #(
     // `ld_kb` is the array's live k-block; the loader needs it as `run_kb`.
     // It is wired through the array's own port rather than duplicated here so
     // there is exactly one source of truth for which block is streaming.
-    assign idle = started_q && !streaming && load_done;   // drained and quiet
+    assign reduce_done = reduce_done_q;
+    assign busy        = (st_q != ST_IDLE);
+    assign idle        = (st_q == ST_IDLE);
 
 endmodule
 

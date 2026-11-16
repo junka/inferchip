@@ -48,7 +48,6 @@ module l2_loader #(
     parameter int N_BUF   = 3,
     parameter int AW      = 8,
     parameter int LD_WAYS = 1,
-    parameter int BASE_K  = 0,      // absolute k of this reduction
     parameter int MAX_OUT = 4       // outstanding requests tolerated
 ) (
     input  wire                          clk,
@@ -56,6 +55,23 @@ module l2_loader #(
 
     // ---- control ---------------------------------------------------------
     input  wire                          start,       // begin loading a reduction
+    // Where this reduction's A and B start. TWO PORTS, not one, and not
+    // parameters.
+    //
+    // A tile is (m_tile, n_tile) over the whole K, so consecutive tiles differ
+    // in their A and B *base addresses*, not in k. A is laid out [M][K] and B
+    // as [K][N], so tile (mt, nt) reads A from mt*s*K and B from nt*s -- two
+    // unrelated numbers.
+    //
+    // The upstream version had a single `BASE_K`, and a single abstract
+    // `mem_addr` that stood for A and B at once. That is exactly enough for one
+    // tile and cannot express a layer at all: there is no address on which
+    // tile 0's A and tile 1's B agree.
+    //
+    // Latched on `start` so a sequencer can change them between reductions
+    // without racing the loader.
+    input  wire [23:0]                   base_a,
+    input  wire [23:0]                   base_b,
     input  wire [7:0]                    run_kb,      // k-block being streamed
     input  wire                          streaming,   // feeder active
     // Bit i set = buffer i is being read by the feeder RIGHT NOW. Comes from
@@ -67,7 +83,13 @@ module l2_loader #(
     output wire                          load_done,   // every k-block written
 
     // ---- abstract memory -------------------------------------------------
-    output reg  [15:0]                   mem_addr,    // absolute k index
+    // The reduction index within this tile, plus the two base addresses. What
+    // lives at (base_a + k, base_b + k) is the memory's business; the loader's
+    // contract is "give me the operand pair for reduction index k of this
+    // tile".
+    output reg  [15:0]                   mem_addr,    // k within the reduction
+    output wire [23:0]                   mem_base_a,
+    output wire [23:0]                   mem_base_b,
     output reg                           mem_req,
     input  wire                          mem_valid,   // one group, in order
     // The memory must HOLD `mem_valid` data until this is high. Without it the
@@ -116,7 +138,9 @@ module l2_loader #(
 
     // ---- outstanding accounting ------------------------------------------
     reg [RNW-1:0] outstanding;
-    reg [15:0]    req_addr;  // absolute k of the next request
+    reg [15:0]    req_addr;  // k of the next request within this reduction
+    reg [23:0]    base_a_q;  // latched base addresses for this reduction
+    reg [23:0]    base_b_q;
 
     // `wr_kb % N_BUF` is a modulo of a REGISTER by a non-power-of-two: a real
     // divider, and the same mistake that was once this project's longest path
@@ -159,30 +183,36 @@ module l2_loader #(
     // lookahead, which is what triple buffering is for. An `ahead < N_BUF-1`
     // version allowed one and left the third buffer permanently unused (with
     // N_KB=3 the loader stalled at wr_kb=2).
-    // ONE bound, always: the loader may be at most N_BUF k-blocks ahead of the
-    // block being streamed.
+    // The bound is on DISTANCE, and the two cases are measured differently.
     //
-    // This is physical capacity, not a policy. There are N_BUF buffers; a block
-    // N_BUF ahead of the reader aliases onto the reader's own buffer. During the
-    // initial fill (`!streaming`) `run_kb` is 0, which is where the feeder will
-    // start, so the same arithmetic sequences the fill: three blocks, then wait
-    // for the array to begin.
+    //   steady state (`streaming`): at most N_BUF blocks ahead of the block
+    //       being streamed. Physical capacity -- a block N_BUF ahead aliases
+    //       onto the reader's own buffer.
     //
-    // Two earlier versions disagreed with each other here:
+    //   initial fill (`!streaming`): at most N_BUF blocks from the START OF
+    //       THIS REDUCTION, i.e. `wr_kb < N_BUF`. NOT `wr_kb - run_kb`.
+    //
+    // The second case has to be written that way because `run_kb` is the
+    // feeder's live k-block counter and it is NOT reset by `start` -- it still
+    // holds the previous reduction's final value until the array begins
+    // streaming. Using the distance then computes `0 - N_KB` and, in 9-bit
+    // unsigned arithmetic, underflows to ~500: the loader concludes it is a
+    // mile behind, `in_window` is false forever, and every reduction after the
+    // first deadlocks with `active` high and no request issued.
+    //
+    // That bug is invisible with one reduction per reset, which is why the
+    // single-tile chain bench never saw it.
+    //
+    // Two earlier versions got OTHER parts of this wrong, recorded because the
+    // same ground keeps being re-covered:
     //   `!streaming ||` exemption  -> unbounded fill, silently overwrote blocks
     //                                it had already reported ready
-    //   `!streaming ? wr_kb < N_KB` -> "fill everything before starting", which
-    //                                is impossible when N_KB > N_BUF and
-    //                                deadlocked at N_KB=4 (load_done never
-    //                                asserted). It also overwrote buffer 0 with
-    //                                block N_BUF when N_KB exceeded N_BUF, so
-    //                                the array read block 3 as if it were 0.
-    //
-    // The deadlock was not an RTL defect: a bench that never starts the feeder
-    // and expects N_KB > N_BUF blocks to load is asking for something the
-    // storage cannot hold.
+    //   `!streaming ? wr_kb < N_KB` -> tried to fill everything before starting;
+    //                                impossible when N_KB > N_BUF, and it
+    //                                overwrote buffer 0 with block N_BUF
     wire [8:0] ahead     = {1'b0, wr_kb} - {1'b0, run_kb};
-    wire       in_window = (ahead < N_BUF);
+    wire       in_window = streaming ? (ahead < N_BUF)
+                                     : (wr_kb < N_BUF[7:0]);
 
     wire       may_write = buf_free && in_window;
     // Corruption monitor: did an ACTUAL WRITE land on a buffer being read?
@@ -214,7 +244,8 @@ module l2_loader #(
     // ---- what we can do this cycle ---------------------------------------
     wire can_issue  = active && may_write &&
                       (outstanding < MAX_OUT[RNW-1:0]) &&
-                      (wr_kb < N_KB) && (req_addr < BASE_K + N_KB * K_BLOCK);
+                      (wr_kb < N_KB) &&
+                      (req_addr < N_KB * K_BLOCK);
     // `may_write` guards BOTH sides. The first version guarded only the issue
     // side, so a request issued when the buffer was free could return after
     // the feeder had advanced onto it -- and the write landed in the buffer
@@ -244,6 +275,8 @@ module l2_loader #(
     wire last_grp  = (wr_idx + LD_WAYS >= K_BLOCK);
 
     assign mem_ready   = can_accept;
+    assign mem_base_a  = base_a_q;
+    assign mem_base_b  = base_b_q;
 
     // ---- the write is COMBINATIONAL, in the handshake cycle ---------------
     // `ld_en`, `ld_k`/`ld_buf_sel` and `ld_a_data`/`ld_b_data` must describe
@@ -273,7 +306,9 @@ module l2_loader #(
             wr_buf           <= 2'd0;
             active           <= 1'b0;
             outstanding      <= {RNW{1'b0}};
-            req_addr         <= BASE_K[15:0];
+            req_addr         <= 16'd0;
+            base_a_q         <= 24'd0;
+            base_b_q         <= 24'd0;
             mem_addr         <= 16'd0;
             mem_req          <= 1'b0;
             collision_events <= 32'd0;
@@ -291,7 +326,9 @@ module l2_loader #(
                 wr_buf      <= 2'd0;
                 active      <= 1'b1;
                 outstanding <= {RNW{1'b0}};
-                req_addr    <= BASE_K[15:0];
+                req_addr    <= 16'd0;
+                base_a_q    <= base_a;
+                base_b_q    <= base_b;
                 kb_ready_r  <= 3'd0;
             end else if (active) begin
                 // ---- issue -------------------------------------------------
