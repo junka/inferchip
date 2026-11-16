@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import pytest
 
-from model.next_step import balanced_at, traffic_at
+from model.next_step import balanced_at, ranked_options, traffic_at
 
 
 def test_today_is_balanced_and_the_array_wins():
@@ -85,3 +85,46 @@ def test_result_is_never_above_the_array():
             for port in (1, 2, 4):
                 r = balanced_at(bits, mc, port, rows=2)
                 assert r["result"] <= r["array_ceiling"] + 1
+
+
+def test_options_report_whether_they_can_be_built():
+    """A row that wins the three-way min but cannot be wired is not an option.
+
+    int8 at a 2-wide R=2 port needs 3,848 B/cycle from L2 -- 153% of what an
+    A100's L2 sustains per mm2. Two rows sat in the table claiming 1,630 and
+    1,063 tok/s while being unbuildable, and nothing said so.
+    """
+    # `port_weights_per_cycle` is S*R bytes, not a width multiplier: 128 is
+    # R=1, 256 is R=2. The L2 rate follows the EFFECTIVE split, so the rows
+    # differ by precision rather than by port width here.
+    opts = {o.name: o for o in ranked_options()}
+    int8 = [o for o in opts.values() if "4-bit" not in o.name]
+    four = [o for o in opts.values() if "4-bit" in o.name]
+    assert int8 and four
+    assert any(not o.l2_buildable for o in int8), (
+        "expected at least one int8 option past a shipping L2; if none is, "
+        "the L2 column has stopped discriminating")
+    for o in four:
+        assert o.l2_buildable, (
+            f"{o.name}: 4-bit halves the byte rate, so it should fit")
+
+
+def test_multicast_does_not_double_count_what_the_baseline_already_has():
+    """The 962 baseline already assumes A is broadcast.
+
+    `l2_bandwidth` defaults to broadcast_a=True, so an "A-multicast" option
+    cannot claim a rate reduction over it. Scaling by the multicast flag would
+    report a saving the baseline has already taken.
+    """
+    # NOTE: `port_weights_per_cycle` is S*R bytes and cannot distinguish port
+    # WIDTH -- "widen load port only" (port=2) and "A-multicast only" (port=1)
+    # both report 128. So the pair that differs only in the multicast flag is
+    # ("widen load port only", "port + multicast"): same 2-wide port, mc
+    # absent versus present.
+    opts = {o.name: o for o in ranked_options()}
+    no_mc = opts["widen load port only"]
+    with_mc = opts["port + multicast"]
+    assert no_mc.l2_bytes_per_cycle == pytest.approx(
+        with_mc.l2_bytes_per_cycle, rel=1e-9), (
+        "multicast must not change the modelled L2 rate: it is already in the "
+        "baseline, so charging it again would report a saving twice")

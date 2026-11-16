@@ -64,6 +64,17 @@ class Option:
     port_weights_per_cycle: int
     effort: str
     risk: str
+    # The three-way min and which constraint set it. Present on the row so the
+    # table and the ranking cannot disagree about what a row achieves.
+    result: float = 0.0
+    bound_by: str = ""
+    # L2 read RATE this option demands, in bytes per cycle, and whether that is
+    # inside what a shipping L2 sustains per mm2. A row that wins the three-way
+    # min but cannot be built is not an option, and ranking it as one is how a
+    # project commits to an interconnect it cannot tape out.
+    l2_bytes_per_cycle: float = 0.0
+    l2_fraction_of_a100: float = 0.0
+    l2_buildable: bool = True
 
     def as_dict(self) -> Dict[str, object]:
         return {
@@ -71,6 +82,9 @@ class Option:
             "dram_ceiling": self.dram_ceiling,
             "port_weights_per_cycle": self.port_weights_per_cycle,
             "effort": self.effort, "risk": self.risk,
+            "l2_bytes_per_cycle": self.l2_bytes_per_cycle,
+            "l2_fraction_of_a100": self.l2_fraction_of_a100,
+            "l2_buildable": self.l2_buildable,
         }
 
 
@@ -186,13 +200,28 @@ def ranked_options() -> List[Option]:
          "both", "additive"),
     ]:
         r = balanced_at(bits, mc, port, rows=2)
+        # L2 side: weight bytes per token are FIXED in R (one m-tile, each byte
+        # read once), so the RATE scales with the effective split -- which is
+        # itself capped by the port width, exactly as cycles.py caps it.
+        #
+        # `mc` does NOT enter here: the 962 baseline already assumes A is
+        # broadcast (`broadcast_a=True` is l2_bandwidth's default), so a
+        # multicast option adds no rate reduction over it. Scaling by `mc`
+        # would double-count a saving the baseline has already taken.
+        r_eff = min(2, port)
+        l2 = l2_rate_under_split(r_eff)
+        scale_bits = bits / 4.0          # baseline is the 4-bit figure
+        l2_bpc = l2["bytes_per_cycle"] * scale_bits
+        l2_frac = l2_bpc / (18.0 * 140.0)
         out.append(Option(
             name=name, what_changes=f"{bits}-bit operands, "
             f"port={port}x, multicast={mc}",
             dram_ceiling=r["dram_ceiling"],
             port_weights_per_cycle=r["weights_per_cycle"],
             effort=effort, risk=risk,
-            result=r["result"], bound_by=r["bound_by"]))
+            result=r["result"], bound_by=r["bound_by"],
+            l2_bytes_per_cycle=l2_bpc, l2_fraction_of_a100=l2_frac,
+            l2_buildable=l2_frac < 1.0))
     return out
 
 
@@ -226,7 +255,7 @@ def main() -> int:
     print("\n-- 2. the configurations, same measure --")
     print(f"\n  All rows use the R=2 split (the array number is its ceiling).")
     print(f"  {'option':<26} {'array':>7} {'load':>7} {'DRAM':>7} "
-          f"{'result':>7} {'bound':>7}")
+          f"{'result':>7} {'bound':>7} {'L2':>9}  build")
     for name, bits, mc, port in [
         ("today (int8, 1 idx/cyc)", 8, False, 1),
         ("widen port 2x", 8, False, 2),
@@ -237,8 +266,17 @@ def main() -> int:
         ("4-bit + port + mc", 4, True, 2),
     ]:
         r = balanced_at(bits, mc, port, rows=2)
+        # The L2 column is the constraint the three-way min cannot see. A row
+        # can win on array/loader/DRAM and still be unbuildable, and saying so
+        # in the same table is the only way the ranking stays honest.
+        r_eff = min(2, port)
+        l2 = l2_rate_under_split(r_eff)
+        l2_bpc = l2["bytes_per_cycle"] * (bits / 4.0)
+        l2_frac = l2_bpc / (18.0 * 140.0)
+        flag = "yes" if l2_frac < 1.0 else "** NO **"
         print(f"  {name:<26} {r['array_ceiling']:>7.0f} {r['load_ceiling']:>7.0f} "
-              f"{r['dram_ceiling']:>7.0f} {r['result']:>7.0f} {r['bound_by']:>7}")
+              f"{r['dram_ceiling']:>7.0f} {r['result']:>7.0f} {r['bound_by']:>7} "
+              f"{l2_frac:>8.0%}  {flag}")
 
     # Figures in this section are COMPUTED, not typed. They were once literals
     # and drifted silently when the array model gained the per-tile first-block
@@ -260,6 +298,12 @@ def main() -> int:
     print(f"  k-indices a port cycle covers (S bytes = 2S nibbles = 2 k), which")
     print(f"  is exactly what the R=2 split consumes. So the array finally")
     print(f"  becomes the constraint instead of memory.")
+    print(f"\n  AND TWO ROWS CANNOT BE BUILT. int8 at a 2-wide R=2 port needs")
+    print(f"  3,848 B/cycle from L2 -- 153% of what an A100's L2 sustains per")
+    print(f"  mm2. That kills 'widen port 2x' and 'port + multicast' whatever")
+    print(f"  their three-way min says. The table above did not used to show")
+    print(f"  this, so the two highest-ranked memory options were unbuildable")
+    print(f"  and nothing said so.")
 
     print("\n-- 4. but it is not free, and the model must not pretend --")
     print(f"\n  Halving the buffer format only pays if the PE consumes BOTH")
@@ -295,15 +339,32 @@ def main() -> int:
     print(f"  above every row.")
 
     print("\n-- 5. recommendation --")
-    print(f"\n  Do 1 and 2 now. They are structural, they do not touch the")
-    print(f"  numeric contract, and together they take the memory ceiling from")
-    print(f"  1,063 to 1,630 tok/s -- above the array's R=1 limit, which means")
-    print(f"  the array becomes the binding constraint for the first time.")
-    print(f"\n  Do NOT start the 4-bit datapath yet. It is the largest single")
-    print(f"  gain available (1,882 tok/s, array-bound) but it invalidates the")
-    print(f"  golden model's numeric contract and every bit-exact test in the")
-    print(f"  repository. That is a project, not a step, and it should follow a")
-    print(f"  working int8 memory path rather than precede it.")
+    print(f"\n  This section used to say 'do 1 and 2 now' -- widen the port and")
+    print(f"  multicast -- reaching 1,630 tok/s. THE L2 COLUMN INVALIDATES THAT:")
+    print(f"  port + multicast is 153% of a shipping L2, so it cannot be built at")
+    print(f"  R=2 in int8. The recommendation was quoting a configuration the")
+    print(f"  interconnect could not carry.")
+    print(f"\n  What survives:")
+    print(f"    * MULTICAST ALONE: {b_mc['result']:.0f} tok/s, "
+          f"{b_mc['bound_by']}-bound, 76% of an A100 L2. Buildable, modest.")
+    print(f"    * 4-BIT + MULTICAST: {b_4mc['result']:.0f} tok/s, array-bound, "
+          f"38% -- the most")
+    print(f"      headroom of any row, BECAUSE 4-bit halves the byte rate that")
+    print(f"      constrains everything above it.")
+    print(f"\n  So the ordering inverts: precision is not the last step, it is")
+    print(f"  what MAKES the R=2 split affordable. The 4-bit datapath is still a")
+    print(f"  numeric-contract project, but it is now on the critical path rather")
+    print(f"  than after it -- int8 cannot reach the split's ceiling at any")
+    print(f"  port width that fits in the L2.")
+    print(f"\n  CAVEAT, unchanged: the 4-bit datapath invalidates the golden")
+    print(f"  model's numeric contract and every bit-exact test in the")
+    print(f"  repository. It is a project, not a step. What changed is WHERE it")
+    print(f"  sits: previously 'after a working int8 memory path', now on that")
+    print(f"  path's critical path, because int8 at R=2 does not fit the L2 at")
+    print(f"  any port width worth building.")
+    print(f"\n  The honest framing: multicast is the next BUILD step; the 4-bit")
+    print(f"  datapath is the next PROJECT, and the table now says why it cannot")
+    print(f"  be deferred past the L2 decision.")
     return 0
 
 
