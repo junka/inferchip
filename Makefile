@@ -1,7 +1,7 @@
 PY ?= python3
 PYTEST ?= $(PY) -m pytest
 
-.PHONY: help budget area power cycles cycles-check edge-check sram-check timing sram-audit cache chain devmem capacity tps compete soc ladder hbm4 buy dp prefill gemv tma next accuracy synth synth-sky130 sim sim-tile sim-layer sim-reduce sim-gemv sim-gemv-e2e sim-ldways sim-abroadcast sim-multi sim-loader sim-chain sim-tiles sim-cache sim-cached sim-vl sim-vl-128 sim-all json test lint clean
+.PHONY: help budget area power cycles cycles-check edge-check sram-check timing sram-audit cache chain devmem capacity tps compete soc ladder hbm4 buy dp prefill gemv tma next accuracy synth synth-sky130 sim sim-tile sim-layer sim-reduce sim-gemv sim-gemv-e2e sim-ldways sim-abroadcast sim-multi sim-loader sim-chain sim-tiles sim-cache sim-cached sim-vl sim-vl-128 sim-fp4-pe sim-fp4-block sim-all json test lint clean
 
 help:
 	@echo "infchip — stage 0 (model + spec)"
@@ -48,6 +48,8 @@ help:
 	@echo "  make sim-cache  L2 hit rate in RTL, against the model's prediction"
 	@echo "  make sim-cached the chain reading through a real memory level"
 	@echo "  make gemv-b3  S=128 GEMV on b3 (needs 62 GB to verilate)"
+	@echo "  make sim-fp4-pe  FP4 e2m1 PE, bit-exact against precision.py"
+	@echo "  make sim-fp4-block  the block boundary: does the rescale cost cycles?"
 	@echo "  make sim-vl   Verilator C++ bench (S=8, scales to 128)"
 	@echo "  make sim-all  all RTL testbenches"
 	@echo "  make json     both reports, plus machine-readable JSON"
@@ -94,6 +96,21 @@ sim-gemv:
 # decides whether the other benches keep their `==` assertions.
 sim-fp4-pe:
 	TOP=fp4_pe TEST_MODULE=test_fp4_pe $(PY) sim/run_sim.py
+
+# The block boundary: does the microscaling rescale cost cycles?
+#
+# The claim under test is narrow. §4d measured that the rescale's accuracy cost
+# is only truncation and that >=12 fractional bits makes it free; §4e cut the
+# state to two accumulators. This bench settles the cycle cost, and the answer
+# is ONE drain at the end of a row -- not one cycle per block boundary.
+#
+# The sweep is not decoration: F_BITS is the parameter §4d's measurement sets,
+# so a bench that only ran at the default would not check that it is wired.
+sim-fp4-block:
+	TOP=fp4_pe_block TEST_MODULE=test_fp4_pe_block F_BITS=4 $(PY) sim/run_sim.py
+	TOP=fp4_pe_block TEST_MODULE=test_fp4_pe_block F_BITS=8 $(PY) sim/run_sim.py
+	TOP=fp4_pe_block TEST_MODULE=test_fp4_pe_block F_BITS=12 $(PY) sim/run_sim.py
+	TOP=fp4_pe_block TEST_MODULE=test_fp4_pe_block F_BITS=16 $(PY) sim/run_sim.py
 
 # The whole GEMV chain, one output row instead of S rows.
 sim-gemv-e2e:

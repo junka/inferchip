@@ -79,11 +79,15 @@ SOURCES = [
     "rtl/acc_drain.sv", "rtl/array_layer.sv", "rtl/sram_port.sv",
     "rtl/gemv_reduce.sv", "rtl/a_broadcast.sv", "rtl/multi_array.sv",
     "rtl/l2_loader.sv", "rtl/l2_chain.sv", "rtl/tile_seq.sv",
+    "rtl/fp4_pe.sv", "rtl/fp4_pe_block.sv",
 ]
 
 # (label, top, parameters, note)
 TARGETS = [
     ("mac_pe", "mac_pe", ["W_ACC"], "one PE: multiplier + accumulator"),
+    ("fp4_pe", "fp4_pe", ["W_ACC"], "FP4 e2m1 PE: decode + exact int multiply"),
+    ("fp4_pe_block", "fp4_pe_block", ["W_ACC", "F_BITS", "W_SCALE"],
+     "FP4 PE + block rescale (barrel shift on the clear wavefront)"),
     ("tile_sram", "tile_sram", ["S", "K_BLOCK", "N_KB", "DEMAND_BYTES",
                                 "PORT_BYTES"], "operand feeder (skewed reads)"),
     ("sram_port", "sram_port", ["DEMAND_BYTES", "PORT_BYTES"],
@@ -220,6 +224,9 @@ def main() -> int:
         # enough to synthesise in reasonable time.
         "N": 2, "LANES": 1, "LD_WAYS": 1, "R_SPLIT": 1,
         "M": 8, "NN": 16, "K": 32,
+        # fp4_pe_block: F_BITS=12 is the value §4d's measurement
+        # prescribes; W_SCALE=8 covers E8M0 with headroom.
+        "F_BITS": 12, "W_SCALE": 8,
     }
     # DEMAND = 0 is "unlimited", which drops the port; measure both so the
     # port's own depth is visible rather than hidden inside the feeder.
@@ -231,7 +238,8 @@ def main() -> int:
     SMALL = {"S": 4, "K_BLOCK": 8, "N_KB": 2, "W_ACC": 32, "AW": 8,
              "N": 1, "LANES": 1, "LD_WAYS": 1, "R_SPLIT": 2, "R": 2,
              "DEMAND_BYTES": 0, "PORT_BYTES": 64,
-             "M": 8, "NN": 8, "K": 16, "MAX_OUT": 4, "READY_CHECK": 1}
+             "M": 8, "NN": 8, "K": 16, "MAX_OUT": 4, "READY_CHECK": 1,
+             "F_BITS": 12, "W_SCALE": 8}
 
     use_liberty = LIBERTY.exists()
     print("=" * 74)

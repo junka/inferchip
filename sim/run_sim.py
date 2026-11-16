@@ -43,7 +43,8 @@ def main() -> int:
                str(ROOT / "rtl/tile_seq.sv"),
                str(ROOT / "rtl/l2_cache.sv"),
                str(ROOT / "rtl/l2_chain_cached.sv"),
-               str(ROOT / "rtl/fp4_pe.sv")]
+               str(ROOT / "rtl/fp4_pe.sv"),
+               str(ROOT / "rtl/fp4_pe_block.sv")]
     top = os.environ.get("TOP", "sys_array")
     kblock = int(os.environ.get("K_BLOCK", "16"))
     build_dir = ROOT / "sim" / "build" / f"{top}_s{side}"
@@ -52,7 +53,7 @@ def main() -> int:
     runner = get_runner(sim)
     # fp4_pe is a single PE: it has W_ACC but no S, so the array-wide default
     # would be an elaboration error rather than a harmless extra parameter.
-    params = {} if top == "fp4_pe" else {"S": side}
+    params = {} if top in ("fp4_pe", "fp4_pe_block") else {"S": side}
     if top not in ("tile_sram", "a_broadcast", "l2_loader", "l2_cache", "l2_chain_cached"):
         params["W_ACC"] = 32
     if top in ("array_tile", "array_layer", "tile_sram", "multi_array"):
@@ -66,6 +67,12 @@ def main() -> int:
         params["PORT_BYTES"] = int(os.environ.get("PORT_BYTES", "64"))
     if top == "gemv_reduce":
         params["R"] = int(os.environ.get("R_SPLIT", "2"))
+    # fp4_pe_block: F_BITS is the parameter that carries §4d's measurement into
+    # hardware, so it has to be steerable from the environment -- otherwise the
+    # bench reads F_BITS from its own env and compares against a DUT still at
+    # the default, and a sweep reports a mismatch that is the harness's fault.
+    if top == "fp4_pe_block":
+        params["F_BITS"] = int(os.environ.get("F_BITS", "12"))
     if top == "tile_sram":
         params["R_SPLIT"] = int(os.environ.get("R_SPLIT", "1"))
     if top in ("tile_sram", "array_layer"):
