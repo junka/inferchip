@@ -45,7 +45,10 @@ module array_layer #(
     // Reduction indices per load cycle, passed to tile_sram. LD_WAYS=1 keeps
     // every port width unchanged; LD_WAYS=2 halves the fill time, which is
     // what lets the R=2 split run at compute speed instead of load speed.
-    parameter int LD_WAYS      = 1
+    parameter int LD_WAYS      = 1,
+    // Pass-through of tile_sram's load back-pressure. 0 keeps every earlier
+    // behaviour identical; a real chain sets it to 1 and drives `kb_ready`.
+    parameter int READY_CHECK  = 0
 ) (
     input  wire                        clk,
     input  wire                        rst_n,
@@ -55,6 +58,8 @@ module array_layer #(
     input  wire signed [8*S*LD_WAYS-1:0] ld_a_data,
     input  wire signed [8*S*LD_WAYS-1:0] ld_b_data,
     input  wire [1:0]                  ld_buf_sel,
+    // Per-buffer "this k-block is complete". Only meaningful with READY_CHECK.
+    input  wire [2:0]                  kb_ready,
 
     input  wire                        start,
     output wire                        busy,
@@ -72,7 +77,13 @@ module array_layer #(
     output wire signed [W_ACC*S-1:0]   drain_data,
     output wire                        drain_done,
 
-    output wire signed [W_ACC*S*S-1:0] acc_packed
+    output wire signed [W_ACC*S*S-1:0] acc_packed,
+
+    // Cycles the stream waited for a buffer the loader had not finished.
+    output wire [31:0]                 starve_cycles,
+    // Which buffers this step reads. Feeds the loader's write guard; see
+    // tile_sram for why the loader cannot derive it.
+    output wire [2:0]                  rd_buf_mask
 );
 
     wire                  en;
@@ -85,7 +96,8 @@ module array_layer #(
 
     tile_sram #(.S(S), .K_BLOCK(K_BLOCK), .N_KB(N_KB), .N_BUF(3), .AW(AW),
                 .DEMAND_BYTES(DEMAND_BYTES), .PORT_BYTES(PORT_BYTES),
-                .R_SPLIT(R_SPLIT), .LD_WAYS(LD_WAYS)) u_feed (
+                .R_SPLIT(R_SPLIT), .LD_WAYS(LD_WAYS),
+                .READY_CHECK(READY_CHECK)) u_feed (
         .clk         (clk),
         .rst_n       (rst_n),
         .ld_en       (ld_en),
@@ -93,6 +105,7 @@ module array_layer #(
         .ld_a_data   (ld_a_data),
         .ld_b_data   (ld_b_data),
         .ld_buf_sel  (ld_buf_sel),
+        .kb_ready    (kb_ready),
         .start       (start),
         .active      (busy),
         .step_en     (step_en),
@@ -100,7 +113,12 @@ module array_layer #(
         .run_kb      (run_kb),
         .t_cycle     (t_cycle),
         .a_out_packed(a_pack),
-        .b_out_packed(b_pack)
+        .b_out_packed(b_pack),
+        .sram_steps  (),
+        .sram_stalls (),
+        .sram_ratio  (),
+        .rd_buf_mask (rd_buf_mask),
+        .starve_cycles(starve_cycles)
     );
 
     assign ld_kb = run_kb;

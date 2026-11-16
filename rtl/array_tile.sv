@@ -47,6 +47,7 @@ module array_tile #(
         .ld_a_data   (ld_a_data),
         .ld_b_data   (ld_b_data),
         .ld_buf_sel  (ld_buf_sel),
+        .kb_ready    (3'b111),   // standalone tile: buffers always ready
         .start       (start),
         .active      (busy),
         .step_en     (step_en),

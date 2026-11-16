@@ -68,7 +68,19 @@ module tile_sram #(
     // The extra indices are consecutive: LD_WAYS=2 means ld_k and ld_k+1 land
     // in the same cycle. Data arrives packed, so the A/B ports are LD_WAYS
     // times wider. With LD_WAYS=1 every port width is unchanged.
-    parameter int LD_WAYS      = 1
+    parameter int LD_WAYS      = 1,
+    // ---- load back-pressure ---------------------------------------------
+    // Every earlier version of this block assumed the host always keeps up:
+    // there was no way for a buffer to be "not loaded yet". Standalone that is
+    // harmless, because the testbench fills the buffers before starting. In a
+    // real chain the loader is a separate block with its own memory latency,
+    // and without this input a loader that falls behind does not slow the
+    // array down -- it lets the array read a half-filled buffer and produce a
+    // plausible wrong number.
+    //
+    // READY_CHECK=0 keeps the old behaviour bit-for-bit (every buffer assumed
+    // ready), so no existing bench or parameterisation changes.
+    parameter int READY_CHECK  = 0
 ) (
     input  wire                  clk,
     input  wire                  rst_n,
@@ -82,6 +94,10 @@ module tile_sram #(
     input  wire signed [8*S*LD_WAYS-1:0] ld_a_data,  // A[0..S-1][k+w]
     input  wire signed [8*S*LD_WAYS-1:0] ld_b_data,  // B[k+w][0..S-1]
     input  wire [1:0]            ld_buf_sel,  // buffer to write
+    // One bit per buffer: that buffer holds a COMPLETE k-block. Ignored unless
+    // READY_CHECK=1. The loader raises a bit when it finishes a k-block and
+    // lowers it when it starts overwriting that buffer.
+    input  wire [2:0]            kb_ready,
 
     // ---- run control ------------------------------------------------------
     input  wire                  start,
@@ -104,10 +120,26 @@ module tile_sram #(
     // ---- bandwidth counters (for measurement, not for control) -----------
     output wire [31:0]           sram_steps,
     output wire [31:0]           sram_stalls,
-    output wire [3:0]            sram_ratio
+    output wire [3:0]            sram_ratio,
+    // Which buffers the CURRENT step reads, one bit per buffer. In GEMM the
+    // skew makes some rows read the previous buffer, so this is usually a
+    // two-hot value; in GEMV it is one-hot.
+    //
+    // A loader cannot derive this from `run_kb` alone -- the skew phase is
+    // internal state -- and getting it wrong means overwriting data the array
+    // is about to consume. So the feeder reports it instead of letting the
+    // loader guess.
+    output wire [2:0]            rd_buf_mask,
+    // Steps blocked because a buffer was not yet complete. Distinct from
+    // sram_stalls (bandwidth): this one means the LOADER fell behind, and no
+    // amount of port widening fixes it. Before READY_CHECK existed there was
+    // no such signal, so a load-starved reduction was indistinguishable from a
+    // fast one -- it just returned wrong numbers.
+    output wire [31:0]           starve_cycles
 );
 
     localparam int DEPTH = S * K_BLOCK;
+    localparam [1:0] NB  = N_BUF[1:0];   // declared early: buf_prv needs it
     localparam int KW    = (K_BLOCK <= 2) ? 1 : $clog2(K_BLOCK);
     // Steps the reduction runs for. GEMM walks the whole K because the rows are
     // skewed by j and each row sees a delayed copy of the same stream. GEMV
@@ -213,6 +245,104 @@ module tile_sram #(
     wire [3:0] port_ratio;
     wire step_wants = running;
 
+    // ---- addressing counters ---------------------------------------------
+    // These used to be computed from t_cycle as `gk / K_BLOCK` and
+    // `(gk / K_BLOCK) % N_BUF`. With N_BUF = 3 the modulo is a *variable
+    // divisor*, so Yosys emits a real divider: measured at 124 levels of logic,
+    // against 40 for the whole PE. That divider -- not the array -- is the
+    // longest path in the design, and at 1.5 GHz it does not close.
+    //
+    // The values it produced are just counters. A KW-bit in-block address, an
+    // 8-bit k-block index and a 2-bit buffer index advance in lockstep with
+    // t_cycle, which is exact because gk increases by one per supplied step and
+    // none is ever skipped.
+    reg [7:0]    kb_idx;
+    reg [1:0]    buf_idx;
+    reg [KW-1:0] addr_idx;
+
+    localparam [KW-1:0]    KB_LAST = K_BLOCK - 1;
+    // GEMV counts within a segment, not the whole block: row j reads
+    // addr_idx + j*SEG, so addr_idx only needs to reach SEG-1. Getting this
+    // wrong (leaving the counter at K_BLOCK) makes row j read past its own
+    // chunk and into the next k-block's data -- found in simulation as row 1
+    // returning k=96 where k=32 was expected.
+    localparam [KW-1:0]    ADDR_LAST = (R_SPLIT == 1) ? KB_LAST : (SEG - 1);
+
+    // ---- buffer readiness -------------------------------------------------
+    // These two derived addresses are declared here, above their first use:
+    // with `default_nettype none` an identifier must be declared before the
+    // continuous assignment that reads it, and readability matters too -- the
+    // readiness rule is about the CURRENT buffer and the PREVIOUS one.
+    wire [15:0] gk      = t_cycle;   // global reduction index
+    wire [1:0]  buf_prv = (buf_idx == 2'd0) ? NB - 2'd1 : buf_idx - 2'd1;
+
+    // A buffer is READ by this step in two cases, and missing either one is a
+    // silent corruption rather than a stall:
+    //   * every row reads the current buffer (`buf_idx`), and
+    //   * in GEMM the skew means rows j > addr_idx read the PREVIOUS buffer.
+    //
+    // The second case is why the condition cannot just be "is the buffer I am
+    // streaming loaded". At the end of a k-block, S-1 rows are still pulling
+    // from `buf_prv`, so a loader that starts refilling it one cycle early
+    // overwrites data the array is about to consume.
+    //
+    // `needs_prv` is written precisely rather than conservatively: requiring
+    // `buf_prv` before any row reads it would deadlock at gk=0, where buf_prv
+    // points at a buffer that has not been loaded and never will be.
+    //
+    // This is also exported as `rd_buf_mask`. A loader CANNOT work this out
+    // from `run_kb`: the skew phase is internal, and the aliasing is exact --
+    // with N_BUF=3, (run_kb+2) % 3 == (run_kb-1) % 3. A loader allowed two
+    // blocks of lookahead therefore targets precisely the buffer the skew is
+    // still draining. The information has to come from here.
+    wire needs_cur = (gk < N_KB * K_BLOCK);
+    wire needs_prv = (R_SPLIT == 1) &&
+                     (addr_idx < S - 1) &&
+                     (gk > addr_idx) &&
+                     (gk < N_KB * K_BLOCK + S - 1);
+
+    // One-hot (or, under skew, two-hot) read mask. Bits above N_BUF-1 are
+    // masked off so the loader can use this directly whatever N_BUF is.
+    // Qualified by `running`. Before the array starts, buf_idx is 0 and
+    // needs_cur is true, so an unqualified mask would claim buffer 0 is being
+    // read while nothing is running -- and the loader could then never write
+    // its own first block. That deadlock is invisible in the block's own bench
+    // (which does not use the mask) and appears only once the loop closes.
+    // The mask must be qualified by `kb_ready`, and this is the subtle part.
+    // A buffer that is NOT ready has no complete data, so there is nothing to
+    // protect in it -- and claiming otherwise deadlocks the chain:
+    //
+    //     feeder wants buffer 1, it is not loaded, so it stalls
+    //     mask says "buffer 1 is being read"
+    //     loader may not write buffer 1
+    //     buffer 1 never becomes ready
+    //
+    // Each side was individually correct and the pair livelocked. The
+    // distinction the mask expresses is "contains data being consumed", not
+    // "is the buffer I would like to read". A ready buffer being drained by
+    // the skew tail stays protected, which is what actually matters.
+    wire [2:0] want_mask = ({3{running}} &
+                            ((needs_cur ? (3'd1 << buf_idx) : 3'd0) |
+                             (needs_prv ? (3'd1 << buf_prv) : 3'd0)));
+    wire [2:0] nb_mask   = (N_BUF >= 3) ? 3'b111 :
+                           (N_BUF == 2) ? 3'b011 : 3'b001;
+
+    // Exported to the loader: data at risk.
+    assign rd_buf_mask = want_mask & kb_ready & nb_mask;
+
+    // Readiness is a DIFFERENT question and must use the UNQUALIFIED mask:
+    // "which buffers would this step read" vs "which of those are loaded".
+    //
+    // Using rd_buf_mask here was a real bug worth recording. Because the mask
+    // has `kb_ready` factored out, testing `rd_buf_mask & ~kb_ready` is
+    // identically zero -- so the readiness check silently became a constant
+    // "ready" and the array ran the whole reduction over unloaded buffers.
+    // The result was plausible and wrong, which is the failure this whole
+    // mechanism exists to prevent.
+    wire bufs_ready = (want_mask & nb_mask & ~kb_ready) == 3'd0;
+
+    wire data_ready = (READY_CHECK == 0) ? 1'b1 : bufs_ready;
+
     generate
         if (DEMAND_BYTES > 0) begin : G_BW_LIMIT
             sram_port #(
@@ -233,36 +363,26 @@ module tile_sram #(
         end
     endgenerate
 
+    // Both limits in one signal: the array advances only when the clock can
+    // supply the step AND the buffer it would read is complete. They are
+    // separate failures (bandwidth vs latency) but the consequence is the
+    // same, and `en = step_en` at the array is what makes them safe.
+    wire can_step = port_ready && data_ready;
+    wire starve   = step_wants && !data_ready;
+
+    reg [31:0] starve_cnt;
+    always @(posedge clk) begin
+        if (!rst_n)      starve_cnt <= 32'd0;
+        else if (starve) starve_cnt <= starve_cnt + 32'd1;
+    end
+    assign starve_cycles = starve_cnt;
+
     // ---- run counter ------------------------------------------------------
     // `running` must be a register: combinational active = en && ... closes a
     // loop with en = active and simulates as X (found in stage 2b).
     // The counter advances only when the memory can supply the step, so a
     // bandwidth shortfall shows up as real elapsed cycles.
     reg running;
-
-    // ---- addressing counters ---------------------------------------------
-    // These used to be computed from t_cycle as `gk / K_BLOCK` and
-    // `(gk / K_BLOCK) % N_BUF`. With N_BUF = 3 the modulo is a *variable
-    // divisor*, so Yosys emits a real divider: measured at 124 levels of logic,
-    // against 40 for the whole PE. That divider -- not the array -- is the
-    // longest path in the design, and at 1.5 GHz it does not close.
-    //
-    // The values it produced are just counters. A KW-bit in-block address, an
-    // 8-bit k-block index and a 2-bit buffer index advance in lockstep with
-    // t_cycle, which is exact because gk increases by one per supplied step and
-    // none is ever skipped.
-    reg [7:0]    kb_idx;
-    reg [1:0]    buf_idx;
-    reg [KW-1:0] addr_idx;
-
-    localparam [1:0]       NB      = N_BUF;
-    localparam [KW-1:0]    KB_LAST = K_BLOCK - 1;
-    // GEMV counts within a segment, not the whole block: row j reads
-    // addr_idx + j*SEG, so addr_idx only needs to reach SEG-1. Getting this
-    // wrong (leaving the counter at K_BLOCK) makes row j read past its own
-    // chunk and into the next k-block's data -- found in simulation as row 1
-    // returning k=96 where k=32 was expected.
-    localparam [KW-1:0]    ADDR_LAST = (R_SPLIT == 1) ? KB_LAST : (SEG - 1);
 
     assign run_kb  = kb_idx;
     assign run_buf = buf_idx;
@@ -280,7 +400,7 @@ module tile_sram #(
             kb_idx   <= 8'd0;
             buf_idx  <= 2'd0;
             addr_idx <= {KW{1'b0}};
-        end else if (running && port_ready) begin
+        end else if (running && can_step) begin
             if (t_cycle + 16'd1 >= TOTAL)
                 running <= 1'b0;
             t_cycle <= t_cycle + 16'd1;
@@ -296,9 +416,7 @@ module tile_sram #(
 
     assign sram_ratio = port_ratio;
     assign active  = running;
-    assign step_en = running && port_ready;
-
-    wire [15:0] gk = t_cycle;              // global reduction index
+    assign step_en = running && can_step;
 
     // ---- skewed reads -----------------------------------------------------
     // Buffer selection is a two-entry lookup: only the current k-block and the
@@ -307,7 +425,6 @@ module tile_sram #(
     // the end of the module). This also removes the division Icarus rejected
     // inside generate bodies, which turned out to be the right answer anyway.
     genvar j, gb;
-    wire [1:0] buf_prv = (buf_idx == 2'd0) ? NB - 2'd1 : buf_idx - 2'd1;
 
     generate
         if (R_SPLIT == 1) begin : G_GEMM
