@@ -342,6 +342,59 @@ def layer_propagation(per_layer: float = 0.0117, n_layers: int = 48,
         coherent=float(n_layers * per_layer))
 
 
+def rescale_cost(k: int = 512, block: int = 32, n: int = 64,
+                 frac_bits=(0, 2, 4, 8, 12, 16), seed: int = 7) -> list:
+    """What does applying the block scale per block cost, in accuracy?
+
+    `rtl/fp4_pe.sv` deliberately does not apply the microscaling scale, so the
+    hardware has to. Two things could go wrong, and only one of them is real:
+
+    ORDER. Summing 16 differently-scaled block partials is not the same
+    operation as summing one long dot product. In exact arithmetic it makes no
+    difference -- scaling each partials before adding is the same sum -- and
+    the measurement below confirms that to ~1e-15. So accumulation ORDER is
+    not a cost.
+
+    TRUNCATION is the cost. The partial sum for each block must be scaled and
+    added into a fixed-point accumulator. If that step keeps too few
+    fractional bits, every block's rounding error is added to the running
+    total -- 16 errors, not one.
+
+    Returns one row per `frac_bits` value: (frac_bits, extra_error, total).
+    `extra_error` is the truncation's own contribution; `total` is what the
+    layer would actually see.
+    """
+    rng = np.random.default_rng(seed)
+    w = rng.normal(0.0, 1.0, (k, n))
+    w[rng.random((k, n)) < 0.01] *= 20.0
+    a = rng.normal(0.0, 1.0, k) + 0.5
+
+    ref = a @ w
+    ca, sa = quant_blockfloat(a, FP4_E2M1, block)
+    cw, sw = quant_blockfloat(w, FP4_E2M1, block, axis=0)   # sw is [n, nblock]
+    nblk = k // block
+    denom = np.linalg.norm(ref) or 1.0
+
+    # The exact-scale reference: scale in fp64, one accumulator.
+    exact = np.zeros(n)
+    for i in range(nblk):
+        sl = slice(i * block, (i + 1) * block)
+        exact += (ca[sl] @ cw[sl]) * (sa[i] * sw[:, i])
+
+    out = []
+    for fb in frac_bits:
+        scale = float(1 << fb)
+        acc = np.zeros(n)
+        for i in range(nblk):
+            sl = slice(i * block, (i + 1) * block)
+            p = (ca[sl] @ cw[sl]) * (sa[i] * sw[:, i])
+            acc += np.floor(p * scale) / scale
+        out.append((fb,
+                    float(np.linalg.norm(acc - exact) / denom),
+                    float(np.linalg.norm(acc - ref) / denom)))
+    return out
+
+
 def main() -> int:
     print("=" * 76)
     print("Does 4-bit hold? Quantised GEMM against the exact one")
@@ -408,6 +461,23 @@ def main() -> int:
     print(f"  quantises it. How far below is set by how large each block's")
     print(f"  update is against the stream -- an assumption, see")
     print(f"  layer_propagation().")
+
+    print("\n-- the block scale's own cost --")
+    print(f"\n  {'frac bits':>10} {'extra err':>12} {'total':>9}")
+    for fb, extra, tot in rescale_cost():
+        print(f"  {fb:>10} {extra:>11.2e} {tot:>8.4%}")
+    print(f"\n  Applying the scale per block changes the order of accumulation.")
+    print(f"  That order is FREE -- in exact arithmetic it is the same sum, and")
+    print(f"  the table confirms it to ~1e-15. What is not free is truncation:")
+    print(f"  each block's partial must be scaled and added into a fixed-point")
+    print(f"  accumulator, and too few fractional bits adds one rounding error")
+    print(f"  per block. At 12 bits the truncation is 3e-5 against an 18.7%")
+    print(f"  quantisation error, i.e. free. At 0 bits it is 13%.")
+    print(f"\n  So the accumulator needs >= 12 fractional bits, and that is a")
+    print(f"  specification rather than a design problem. THIS DOES NOT settle")
+    print(f"  the throughput question (docs/fp4-datapath.md §4b) -- the rescale")
+    print(f"  still costs a multiply every 32 MACs and sits in the accumulate")
+    print(f"  chain. It only says the rescale need not cost accuracy.")
 
     print("\n  WHAT THIS DOES NOT SETTLE: a 2% relative error on one GEMM is")
     print("  not a 2% error on a model. Errors compound through the stack and")

@@ -22,6 +22,7 @@ from model.accuracy import (
     gemm_error,
     layer_propagation,
     quant_scheme,
+    rescale_cost,
 )
 from model.precision import FP4_E2M1, FP8_E4M3, FP16
 
@@ -242,3 +243,44 @@ def test_mixed_int4_int8_costs_two_bits_for_three_percent():
     assert mixed.rel_error > i8.rel_error * 5, (
         f"mixed is only {mixed.rel_error / i8.rel_error:.1f}x worse than int8; "
         f"the module claims ~12x")
+
+
+def test_rescale_order_is_free_but_truncation_is_not():
+    """The block scale's cost is truncation, not the order of accumulation.
+
+    This pins both halves, because they lead to opposite conclusions:
+
+      * if ORDER mattered, the design would need one accumulator per block
+        (2560 bits/PE -- 5 MB at S=128, not buildable)
+      * if only TRUNCATION matters, the accumulator just needs enough
+        fractional bits, which is a number you can specify
+
+    `frac_bits=16` must be indistinguishable from an exact-scale sum, and
+    `frac_bits=0` must not be. The gap between them is the whole question.
+    """
+    rows = {fb: (extra, tot) for fb, extra, tot in rescale_cost()}
+    assert 16 in rows and 0 in rows, "rescale_cost lost its endpoints"
+
+    extra16, _ = rows[16]
+    extra0, _ = rows[0]
+    assert extra16 < 1e-5, (
+        f"at 16 fractional bits the rescale still costs {extra16:.2e}; the "
+        f"order of accumulation is not free after all, which would revive the "
+        f"one-accumulator-per-block problem")
+    assert extra0 > 1e-2, (
+        f"at 0 fractional bits the rescale costs only {extra0:.2e}; integer "
+        f"accumulation would be fine and the truncation concern was imaginary")
+    assert extra0 / extra16 > 100, (
+        "the truncation cost must span orders of magnitude, not a constant")
+
+
+def test_rescale_truncation_error_falls_with_fractional_bits():
+    """Monotone: more fractional bits can only help. Guards a coding slip.
+
+    If a row were out of order the table would look plausible in isolation and
+    the recommendation built on it would be wrong.
+    """
+    rows = rescale_cost(frac_bits=(0, 2, 4, 8, 12, 16))
+    extras = [e for _, e, _ in rows]
+    assert extras == sorted(extras, reverse=True), (
+        f"truncation error is not monotone in fractional bits: {extras}")

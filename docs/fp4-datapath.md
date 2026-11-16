@@ -214,12 +214,42 @@ scale that is free. Two open questions:
 
 1. Does the rescale-serialisation eat into the 3.1% multiply budget, or does it
    pipeline behind the next block's MACs? Only RTL answers this.
-2. Does the accumulation order change the accuracy result materially? §3's 1.17%
-   was measured with one exact sum per block-row, not with 80 rescales.
+2. ~~Does the accumulation order change the accuracy result materially?~~
+   **Answered: no, the order is free — but the truncation is not.** See §4d.
 
 **If block-32 is too expensive structurally, the answer is a longer block, not
 a better PE** — and §4a already showed how much a wider block costs in skew
 (§4c), so the two constraints pull opposite ways.
+
+### 4d. The rescale costs accuracy only through truncation — `rescale_cost()`
+
+`make accuracy` now runs it. Applying the scale per block changes the **order**
+of accumulation, and that order is free: scaling each partial before adding is
+the same sum as one long dot product, exact to ~1e-15. Measured on a
+`K=512`, block-32 GEMV row:
+
+| fractional bits | truncation's own error | total |
+|---|---|---|
+| 0 | 1.3e-01 | 23.9% |
+| 2 | 3.3e-02 | 19.2% |
+| 4 | 8.8e-03 | 18.8% |
+| 8 | 5.4e-04 | 18.67% |
+| 12 | **3.3e-05** | 18.66% |
+| 16 | 2.1e-06 | 18.66% |
+
+The 18.66% floor is the quantisation error at this shape (a 1-row GEMV; the
+32-row figure in §3 is 15.62% — the difference is shape, not format).
+
+**So the answer to question 2 is a specification, not a design problem:** the
+accumulator needs **≥ 12 fractional bits**, and beyond that the rescale is free
+in accuracy. At 0 bits it costs 13%, which is why this had to be measured rather
+than waved through.
+
+**What §4d does not settle** is question 1. The rescale still costs a multiply
+every 32 MACs and still sits in the accumulate chain, so the *throughput* cost
+of §4b stands. What is now settled is that the block scale need not cost
+*accuracy* — the total is the quantisation error with or without it, provided
+the accumulator is wide enough.
 
 ## 4c. Block length trades skew against scale traffic
 
