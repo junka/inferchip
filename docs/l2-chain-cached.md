@@ -93,7 +93,47 @@ That also explains why the walk-order work (`docs/tile-seq.md`) buys nothing
 today: the ordering makes A's and B's repeats contiguous, but with a fused
 cache line those repeats are not cache hits at all.
 
-## 6. What this does not establish
+## 6. The cost of putting the cache in the path: 141%
+
+The layer takes **1313 cycles with the cache and 545 without**. Decomposed:
+
+| term | cycles |
+|---|---|
+| ideal (8 tiles x `N_KB*K_BLOCK + 2S-1`) | 312 |
+| without the cache, measured | 545 |
+| **with the cache, measured** | **1313** |
+| memory stall inside the cache (`l2_stall_cycles`) | **0** |
+| feeder starvation | 376 |
+
+`l2_stall_cycles` is **zero**: the backing store always answers immediately.
+The cost is not memory latency, and it is not a miss rate — it is
+**serialisation**. The cache occupies itself for 3 cycles per miss
+(`IDLE -> FETCH -> RESP -> IDLE`) and 2 per hit, against an abstract model that
+accepts a group every cycle:
+
+```
+256 requests x 3 cycles occupancy = 768 cycles
+545 + 768 = 1313  -- exact
+```
+
+So this block, as built, is a **measurement harness and cannot be the memory
+level of the real design**. At the design point (S=128, K_BLOCK=256, N_KB=20) a
+tile needs 0.95 groups per array cycle, and a blocking cache serving 1 group per
+3 cycles would be **3x too slow** — decisively binding, not marginal.
+
+A streaming cache must accept a request while a previous miss is in flight. That
+is a different structure — a completion queue plus per-line state — not a deeper
+request queue. The in-flight bound is already known: `MAX_OUT` (4), from the
+depth contract in §3.
+
+### What this reorders
+
+The earlier plan was "split the A and B request streams, worth up to 2.67x less
+backing traffic". That is still true and still unbuilt — but it is **not the
+next step**, because backing traffic is not what binds here. Splitting the
+streams when `l2_stall_cycles` is zero would buy nothing measurable.
+
+## 7. What this does not establish
 
 - **One reduction, not a layer.** `l2_chain` does a single reduction per
   `start`; the multi-tile reuse the walk order exists for is a `tile_seq`
@@ -104,8 +144,11 @@ cache line those repeats are not cache hits at all.
   the design argues neither level should have. What this establishes is that
   the reuse is real and convertible into cycles. Turning it into a scratchpad
   schedule — where the controller decides what is resident — remains the work.
+- **The cache is blocking, so it cannot be the memory level as built** (§6).
+  Making it streaming is the next structural step, and it is independent of the
+  A/B stream split, which buys nothing while `l2_stall_cycles` is zero.
 
-## 7. Harness traps worth recording
+## 8. Harness traps worth recording
 
 `all_done` is `&done`, and `done` is a **single-cycle pulse**. Reading it after
 a `Timer(1ns)` delay samples the following cycle and misses it, which presents
