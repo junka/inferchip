@@ -180,11 +180,21 @@ Pick two; the third is determined.
 **Consequence:** the chip is a *DRAM-streaming* engine. SRAM is a working-set
 buffer, not a model store. Every architectural decision follows from this.
 
-DRAM choice: **LPDDR5X**. **128 GB at 256 GB/s** on a 256-bit interface
-(4 channels), interposer-free — a fraction of HBM's cost. The interface was
-sized for bandwidth, and 128 GB is exactly the capacity those 4 channels hold,
-so the capacity decision added no pins. This is the single biggest cost lever
-and the reason a "no-IP-buy" project can be economically sane.
+DRAM choice: **HBM4E, 4 × 64 GB = 256 GB at 8.2 TB/s** (D10, decided
+2026-11-12). The earlier LPDDR5X answer — 128 GB at 512 GB/s on 8 channels,
+interposer-free — remains the **fallback**: it is 2.9× cheaper per token and
+still clears the 200 tok/s target at 243.
+
+The move was not taken for bandwidth's own sake. At 512 GB/s decode was
+interface-bound at 243 tok/s with the array 99.9% idle; at 8.2 TB/s DRAM could
+supply 3,895 tok/s and the **array becomes the limit at 910**. The bottleneck
+moved from memory into the array, which is the open question D4 now carries.
+
+> **What it costs.** HBM is ~94% of a $24.3–25.0k BOM at 10k units, and the
+> package is stitched CoWoS (805 mm² across 2 exposures). The interposer
+> itself is ~$754/unit; the dominant packaging term is NRE, which amortises
+> only above ~10k units. **Securing CoWoS and HBM allocation is a multi-year
+> business-development task and is the project's central commercial risk.**
 
 > An earlier revision said "24 GB at ~1 TB/s". Both numbers were wrong: 24 GB
 > did not hold the LLM plus DiT (27.3 GB at 4 bit), and ~1 TB/s implied a
@@ -622,7 +632,7 @@ DRAM interface, and the software stack; not the multiplier organisation.
 | Image generation (W2, 1024², 28 steps) | **≤ 3 s (measured 2.05 s)** | **bandwidth-bound**; see `docs/latency.md` |
 | Peak dense compute | **~1.4 POPS INT8-equivalent** | already above what 150 W can feed |
 | DRAM bandwidth | **512 GB/s** | 8 LPDDR5X channels; decode reads 2.1 GB/token |
-| DRAM capacity | **128 GB** | fits the 4→8 channel interface; see `docs/capacity-plan.md` |
+| DRAM capacity | **256 GB** | HBM4E 4 × 64 GB; the 128 GB LPDDR answer is superseded (D10) |
 | On-die SRAM | 64 MB | see §5.1, cheap in area at this scale |
 | Die area | **~372 mm²** | ±40%; N5; was 359 at 256 GB/s |
 | TDP / peak burst | **173 W / 305 W** | throttle policy mandatory; burst exceeds 300 W |
@@ -736,9 +746,9 @@ Track decisions here with dates. Unresolved items are ranked by cost.
 | D5 | Single-die vs 2.5D (compute + DRAM) | open | package cost |
 | D6 | FP4 block scale: MX E8M0 vs NVFP4 FP8 | open | accuracy study |
 | D7 | Which open RISC-V core | open | software team |
-| D8 | ~~Device DRAM 24 GB is short~~ — **RESOLVED 2026-11-12: 128 GB.** Largest capacity the existing 4-channel/256-bit interface holds, so no new pins. See `docs/capacity-plan.md` | **closed** | — |
+| D8 | ~~Device DRAM 24 GB is short~~ — **RESOLVED 2026-11-12: 128 GB** under LPDDR5X: the largest capacity the 4-channel/256-bit interface holds, so no new pins. **SUPERSEDED by D10**, which moved to HBM4E and made capacity 256 GB (4 × 64 GB). The 24 GB finding stands: LLM + DiT at 4 bit is 27.3 GB, and 128 GB was the LPDDR answer to that. See `docs/capacity-plan.md` | **closed; superseded by D10** | — |
 | D9 | Host link: PCIe Gen5 x8 vs x16/Gen6. Faster links only shorten a once-per-boot load; see `docs/chain.md` §5 | open, low urgency | host interface, IP licence |
-| D10 | **Memory type fork: LPDDR5X 512 GB/s (243 tok/s, ~$512 DRAM, standard BGA) vs HBM3e 6 stacks (3420 tok/s, ~$9,600 DRAM, 2-reticle CoWoS SoC).** $/tok/s roughly level; the choice is market segment AND whether CoWoS/HBM allocation can be secured. See `docs/competitive.md`, `docs/soc-hbm.md` | **open, blocks the package and DRAM contract** | product positioning, **supply-chain access**, 2.5D capability |
+| D10 | ~~Memory type fork~~ — **RESOLVED 2026-11-12: HBM4E, 4 × 64 GB = 256 GB at 8.2 TB/s**, replacing LPDDR5X 512 GB/s / 128 GB. Decode becomes array-bound at 910 tok/s (DRAM could do 3,895); package is stitched CoWoS, 805 mm² across 2 exposures; BOM ≈ $24.3–25.0k at 10k units of which HBM is 94%. LPDDR5X remains the fallback at 243 tok/s. **Open sub-question: CoWoS and HBM allocation must be secured**, which is a multi-year business-development task, not an engineering one. See `docs/hbm4-design-point.md`, `docs/soc-hbm.md` | **closed on type; allocation open** | product positioning, **supply-chain access**, 2.5D capability |
 
 ---
 
