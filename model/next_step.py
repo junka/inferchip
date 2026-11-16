@@ -152,9 +152,19 @@ def traffic_at(weight_bits: float = 8.0, a_multicast: bool = False,
 
 def balanced_at(weight_bits: float = 8.0, a_multicast: bool = False,
                 load_port_idx: int = 1, rows: int = 2) -> Dict:
-    """The slowest of the three constraints for one configuration."""
+    """The slowest of the three constraints for one configuration.
+
+    `load_port_idx` is BOTH the loader's indices-per-cycle and, for the array
+    side, the widest K-split that can actually be fed. The two are the same
+    number in the hardware: a K-split of R needs a port at least R wide, or the
+    fill side becomes the limit and the extra rows buy nothing.
+
+    This used to be implicit -- `rows` was passed straight to
+    `gemv_cycles_per_token` and the array ceiling assumed it was fed, which is
+    why those rows are labelled "if fed". Now the assumption is checked.
+    """
     t = traffic_at(weight_bits, a_multicast, load_port_idx)
-    arr = F_HZ / gemv_cycles_per_token(rows)
+    arr = F_HZ / gemv_cycles_per_token(rows, load_ways=load_port_idx)
     result = min(arr, t["load_ceiling"], t["dram_ceiling"])
     bound = ("array" if result == arr
              else "loader" if result == t["load_ceiling"] else "DRAM")

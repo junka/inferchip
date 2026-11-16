@@ -286,7 +286,23 @@ def model_layer(name: str, m: int, k: int, n: int,
     # below and is NOT divided -- that asymmetry is why the split has
     # diminishing returns as tiles get shorter.
     if r_split > 1:
-        compute_cycles = compute_cycles / r_split
+        # A K-split shortens the CONSUME side only. The loader still needs
+        # K_BLOCK/LD_WAYS cycles to fill a k-block, so the split is clean only
+        # while the load port is at least as wide as the split:
+        #
+        #     consume per k-block = K_BLOCK / r_split
+        #     fill    per k-block = K_BLOCK / load_ways
+        #
+        # With load_ways < r_split the layer becomes LOAD-bound and the
+        # effective k-loop is the fill time, not the compute time. Charging
+        # only the division would report a saving the hardware cannot reach.
+        #
+        # Measured in RTL (sim/test_probe_tmp, S=8 K_BLOCK=32 N_KB=3):
+        #   R=1 W=1  147 cycles
+        #   R=2 W=1  130   (starve=31: load-bound, as predicted)
+        #   R=2 W=2   83   (starve=0)
+        effective_split = min(r_split, max(1, tile.load_ways))
+        compute_cycles = compute_cycles / effective_split
 
     # Padding waste decomposes exactly into three disjoint pieces:
     #   edge (M-pad + N-pad, computed over the *unpadded* K)

@@ -491,3 +491,44 @@ def test_narrow_port_never_underestimates_stall():
     assert wide.cycles.sram_stall_cycles == 0
     assert just_narrow.cycles.sram_stall_cycles > 0, (
         "256/255 is a real (if tiny) shortfall; it must not round down to zero")
+
+
+# ---------------------------------------------------------------------------
+# The GEMV K-split: it shortens the consume side only
+# ---------------------------------------------------------------------------
+
+def test_k_split_needs_a_load_port_at_least_as_wide():
+    """R > LD_WAYS is load-bound, so the split buys nothing.
+
+    The array consumes a k-block in K_BLOCK/R cycles but the loader still needs
+    K_BLOCK/LD_WAYS to fill one. Charging only the division would report a
+    saving the hardware cannot reach.
+
+    Measured in RTL (S=8, K_BLOCK=32, N_KB=3): R=2 at LD_WAYS=1 gave 130 cycles
+    with starve=31 against 147 at R=1 -- nearly no gain, and the starve count
+    says why. At LD_WAYS=2 the same reduction took 83 cycles with starve=0.
+    """
+    a = ArrayConfig(side=128)
+    narrow = TileConfig(k_block=256, load_ways=1)
+    wide = TileConfig(k_block=256, load_ways=2)
+    r1 = model_layer("g", 1, 5120, 4096, a, narrow, 28, r_split=1)
+    r2n = model_layer("g", 1, 5120, 4096, a, narrow, 28, r_split=2)
+    r2w = model_layer("g", 1, 5120, 4096, a, wide, 28, r_split=2)
+
+    assert r2n.cycles.compute_cycles == pytest.approx(
+        r1.cycles.compute_cycles, rel=1e-9), (
+        "R=2 with a narrow load port must gain nothing: the fill side is the "
+        "limit, not the compute side")
+    assert r2w.cycles.compute_cycles < r1.cycles.compute_cycles * 0.75, (
+        "a wide enough port must actually deliver the split's saving")
+
+
+def test_k_split_is_capped_by_the_load_width():
+    """Beyond the port width, more rows buy nothing until the port widens."""
+    a = ArrayConfig(side=128)
+    t2 = TileConfig(k_block=256, load_ways=2)
+    r2 = model_layer("g", 1, 5120, 4096, a, t2, 28, r_split=2)
+    r4 = model_layer("g", 1, 5120, 4096, a, t2, 28, r_split=4)
+    assert r4.cycles.compute_cycles == pytest.approx(
+        r2.cycles.compute_cycles, rel=1e-9), (
+        "R=4 on a 2-wide port is still fill-limited, so it cannot beat R=2")

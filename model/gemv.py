@@ -134,14 +134,23 @@ def gemv_cycles_per_token(rows: int = 4, n_arrays: int = 28,
     Keeping this in ONE place matters: `next_step.py` and `hbm4_design_point.py`
     both derive an array ceiling, and before this they used different formulas.
     """
+    # NOTE: this returns ARRAY-ONLY cycles. The load side is modelled
+    # separately in `sweep_rows`, which knows about n_tiles and the port width.
+    # Putting a load cap here too would double-count it -- and the two would
+    # disagree, because this function has no notion of how many tiles a layer
+    # walks.
+    #
+    # `load_ways` is kept as a parameter because the first-block fill does
+    # depend on it; it is not a general cap on rows.
+    effective_rows = rows
     layers, _ = _decode_layers()
     total = 0.0
     for l in layers:
         n_local = math.ceil(l.n / n_arrays)
         n_tiles = math.ceil(n_local / side)
-        reduce_steps = math.log2(rows) if rows > 1 else 0.0
-        first_fill = (k_block / max(1, load_ways)) / rows
-        total += n_tiles * (l.k / rows + reduce_steps + first_fill
+        reduce_steps = math.log2(effective_rows) if effective_rows > 1 else 0.0
+        first_fill = (k_block / max(1, load_ways)) / effective_rows
+        total += n_tiles * (l.k / effective_rows + reduce_steps + first_fill
                             + (2 * side - 1))
     return total
 
