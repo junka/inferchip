@@ -94,7 +94,47 @@ What HBM4E *is* good for at this design point:
 
 What it is **not** good for yet: single-stream decode speed.
 
-## 5. What this means for the next piece of work
+## 5. Two things the area/power numbers do not cover
+
+`make dp` reports a die and a TDP. Neither is the design point's, and this
+records why rather than leaving the caveat in prose.
+
+### The reported die carries an LPDDR PHY
+
+`design_point_summary()` documents that `area_power.py` models an LPDDR PHY
+sized from bandwidth, and that at 8.2 TB/s this would give a nonsense die. It
+then calls `ChipConfig()` anyway — **whose default is 512 GB/s**, the LPDDR
+part. So the reported 372 mm² includes a 27.4 mm² LPDDR PHY, and the 173 W
+includes that PHY's power.
+
+The HBM figure is 5.6 mm² of interface — four 2048-bit blocks on the die edge,
+with the memory in the package. Swapping it in gives **~350 mm², not 372**: about
+6% smaller.
+
+The lesson is not the 22 mm². It is that **a caveat in prose does not remove a
+term from the arithmetic.** The docstring said the right thing for months while
+the code computed the wrong one, and nothing compared them.
+
+### Both are charged at peak bandwidth, not at traffic
+
+`power_estimate` multiplies `cfg.bw_gbs`, so memory power is charged as though
+the part streams at its full interface continuously:
+
+| | GB/s moved | memory power @3.0 pJ/bit |
+|---|---|---|
+| interface peak | 8,200 | **429 W** |
+| decode batch 1, R=1 | 1,981 | 104 W |
+| decode batch 1, R=2 | 3,708 | 194 W |
+
+So the design point's TDP is **~4× overstated if decode is the typical
+workload**, and correct only if the part is expected to sustain peak bandwidth.
+
+This is not specific to HBM — the same formula charges LPDDR at its peak too.
+It is a question about what a TDP *means* (worst case for the cooler, or a
+workload-weighted average), and it deserves its own decision rather than a
+quiet multiplier change.
+
+## 6. What this means for the next piece of work
 
 The memory decision is settled; the array shape is now the open question. Three
 candidates, in ascending order of effort:
