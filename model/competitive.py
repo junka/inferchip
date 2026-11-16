@@ -57,8 +57,16 @@ B300 = {
 # DRAM pricing, rough 2026 levels. HBM is the dominant cost of a B300-class card.
 LPDDR_USD_PER_GB = (3.0, 5.0)
 HBM_USD_PER_GB = (60.0, 90.0)
+# HBM3e reference stack, kept as the baseline this comparison was written
+# against. HBM4E differs in both density and rate; see model/hbm4_design_point.py.
 HBM_GB_PER_STACK = 24.0
 HBM_TBPS_PER_STACK = 1.2
+# HBM4's per-stack bandwidth follows from the 2048-bit interface at ~8 Gb/s,
+# independent of how many GB the stack holds:
+#     2048 bits * 8 Gb/s / 8 = 2.048 TB/s per stack
+# The HBM3e figure above is 1.2 because its interface runs slower. Using the
+# 3e rate with the 4e stack count understates bandwidth by 1.7x.
+HBM4_TBPS_PER_STACK = 2.05
 HBM_STACK_MM2 = 121.0
 RETICLE_MM2 = 858.0
 
@@ -157,7 +165,11 @@ def cost_per_throughput(weight_bits: float = 4.0) -> Dict[str, Dict]:
     return out
 
 
-def hbm_at_our_capacity(dram_gb: float = 128.0) -> Dict[str, object]:
+def hbm_at_our_capacity(dram_gb: float = 128.0,
+                        gb_per_stack: float = HBM_GB_PER_STACK,
+                        label: str = "HBM3e",
+                        tbps_per_stack: float = HBM_TBPS_PER_STACK
+                        ) -> Dict[str, object]:
     """The option the first version of this analysis missed.
 
     Six HBM3e stacks hold 128 GB and deliver 7.2 TB/s -- 14x the LPDDR5X
@@ -170,17 +182,38 @@ def hbm_at_our_capacity(dram_gb: float = 128.0) -> Dict[str, object]:
     stacks in two rows. Summing footprints is the pessimistic bound, which is
     the right direction for a viability check.
     """
-    stacks = int(-(-dram_gb // HBM_GB_PER_STACK))
-    tbs = stacks * HBM_TBPS_PER_STACK
+    # Stack DENSITY is the free lever: bandwidth is set by the 2048-bit
+    # interface, not by how many GB a stack holds (docs/hbm4-capacity.md §1),
+    # so a denser stack holds more capacity at the same PHY count, the same
+    # bandwidth, and the same footprint.
+    #
+    # This function used to hardcode 24 GB -- the HBM3e figure -- which at the
+    # 256 GB design point reported 11 stacks and 1.96 reticles. The HBM4E part
+    # is 64 GB per stack, giving 4 stacks and 0.98 reticles: ONE reticle, not
+    # two. That is the difference between a standard and a stitched interposer,
+    # and it was masked by a stale constant.
+    stacks = int(-(-dram_gb // gb_per_stack))
+    # The RATE is a per-stack property too, and it is a separate constant from
+    # the density: HBM3e runs its 2048-bit interface slower than HBM4 does.
+    # Using the 3e rate with a 4e stack count gave 4.8 TB/s for a part the rest
+    # of the project models at 8.2.
+    tbs = stacks * tbps_per_stack
     stack_mm2 = stacks * HBM_STACK_MM2
-    die = area_estimate(ChipConfig(dram_gb=dram_gb)).die_mm2
+    # The die must be the one that PAIRS with this memory. `ChipConfig()` at
+    # its LPDDR default gives a die carrying an LPDDR PHY, which is the wrong
+    # part for an HBM interposer -- and the error is a whole 27 mm2 block.
+    cfg = (ChipConfig(memory="hbm", bw_gbs=tbs * 1000.0,
+                      hbm_stacks=stacks, dram_gb=dram_gb)
+           if label.startswith("HBM4") else ChipConfig(dram_gb=dram_gb))
+    die = area_estimate(cfg).die_mm2
     # Footprints sum: pessimistic because stacks flank the die and their
     # keep-outs can overlap in the corners.
     total_mm2 = stack_mm2 + die
     reticles = total_mm2 / RETICLE_MM2
     dram_usd = dram_gb * sum(HBM_USD_PER_GB) / 2
     return {
-        "stacks": stacks, "capacity_gb": stacks * HBM_GB_PER_STACK,
+        "label": label, "gb_per_stack": gb_per_stack,
+        "stacks": stacks, "capacity_gb": stacks * gb_per_stack,
         "tb_s": tbs, "stack_mm2": stack_mm2, "interposer_mm2": total_mm2,
         "reticles": reticles, "dram_usd": dram_usd,
         "viable": reticles <= 3.0,

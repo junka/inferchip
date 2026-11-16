@@ -145,6 +145,30 @@ It is a question about what a TDP *means* (worst case for the cooler, or a
 workload-weighted average), and it deserves its own decision rather than a
 quiet multiplier change.
 
+## 5b. The package fits one reticle — and that was hidden by a stale constant
+
+`hbm_at_our_capacity()` computed the interposer with HBM3e constants baked in:
+**24 GB per stack and 1.2 TB/s per stack**. At the 256 GB design point that
+gave 11 stacks, **1.95 reticles** and a stitched interposer.
+
+The design point is 4 stacks of 64 GB. Density is the *free* lever — bandwidth
+comes from the 2048-bit interface, not from how many GB a stack holds
+(`docs/hbm4-capacity.md` §1) — so:
+
+| | stacks | interposer | reticles | package |
+|---|---|---|---|---|
+| HBM3e constants | 11 | 1,669 mm² | **1.95** | stitched mask |
+| **HBM4E design point** | **4** | **805 mm²** | **0.94** | **one standard mask** |
+
+That is not a 2× cost difference in the interposer; it is the difference
+between a **normal CoWoS order and a custom stitching program**, with the
+reticle-seam yield penalty that comes with the latter.
+
+Two stale constants, one masked the other: the density was wrong (24 → 64 GB)
+and the per-stack rate was wrong (1.2 → 2.05 TB/s). Using the 3e rate with a
+4e stack count would have reported 4.8 TB/s for a part the rest of the project
+models at 8.2.
+
 ## 6. What this means for the next piece of work
 
 The memory decision is settled; the array shape is now the open question. Three

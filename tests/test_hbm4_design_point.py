@@ -130,3 +130,28 @@ def test_decode_memory_bandwidth_is_far_below_the_interface():
     assert w4["cycles_per_token"] == pytest.approx(
         w8["cycles_per_token"], rel=1e-6)
     assert w4["memory_w"] == pytest.approx(w8["memory_w"] / 2, rel=1e-6)
+
+
+def test_design_point_package_fits_one_reticle():
+    """4 stacks of 64 GB, not 11 of 24 GB -- and that changes the package class.
+
+    `hbm_at_our_capacity` hardcoded HBM3e's 24 GB/stack and 1.2 TB/s/stack, so
+    at 256 GB it reported 11 stacks, 1.95 reticles and a stitched interposer.
+    HBM4E is 64 GB/stack at 2.05 TB/s, giving 4 stacks, 805 mm2 and 0.94
+    reticles -- under one standard mask.
+
+    Density is the free lever: bandwidth is set by the 2048-bit interface, so
+    more GB per stack costs no PHY sites and no footprint.
+    """
+    from model.competitive import HBM4_TBPS_PER_STACK, hbm_at_our_capacity
+    pkg = hbm_at_our_capacity(HBM4E["capacity_gb"], HBM4E["stack_gb"],
+                              "HBM4E", HBM4_TBPS_PER_STACK)
+    assert pkg["stacks"] == 4
+    assert pkg["tb_s"] == pytest.approx(HBM4E["bandwidth_tbs"], rel=0.01)
+    assert pkg["reticles"] < 1.0, (
+        f"{pkg['reticles']:.2f} reticles means a stitched interposer; the "
+        f"design point should fit a standard mask")
+    # And the HBM3e constants must give the OTHER answer, or the test above
+    # would pass for the wrong reason.
+    old = hbm_at_our_capacity(HBM4E["capacity_gb"], 24.0, "HBM3e", 1.2)
+    assert old["stacks"] == 11 and old["reticles"] > 1.5

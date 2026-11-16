@@ -37,6 +37,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List
 
 from .area_power import ChipConfig, area_estimate, cost_estimate, tdp_estimate
+from .competitive import HBM4_TBPS_PER_STACK, hbm_at_our_capacity
 from .cycles import ArrayConfig, TileConfig, model_layer
 from .workload import build_moe_llm
 
@@ -218,6 +219,21 @@ def main() -> int:
     print(f"  belongs in a TDP is a decision about what TDP MEANS (cooler")
     print(f"  sizing at worst case, or a workload-weighted average), not a")
     print(f"  modelling convenience. Stated both ways rather than picked.")
+
+    print("\n-- 1c. the package, which is the part nobody prices --")
+    pkg = hbm_at_our_capacity(HBM4E["capacity_gb"], HBM4E["stack_gb"],
+                             "HBM4E", HBM4_TBPS_PER_STACK)
+    print(f"\n  {pkg['stacks']} stacks x {pkg['gb_per_stack']:.0f} GB "
+          f"-> {pkg['tb_s']:.1f} TB/s")
+    print(f"  interposer {pkg['interposer_mm2']:.0f} mm2 = "
+          f"{pkg['reticles']:.2f} reticles")
+    print(f"\n  Under ONE reticle, so a standard mask -- no stitching, no")
+    print(f"  reticle-seam yield penalty. This is the number that decides")
+    print(f"  whether the package is a normal CoWoS order or a custom program.")
+    print(f"\n  It was previously computed with HBM3e constants (24 GB and")
+    print(f"  1.2 TB/s per stack): 11 stacks, 1.95 reticles. The design point")
+    print(f"  needs 4 denser stacks, and density is the free lever --")
+    print(f"  bandwidth comes from the 2048-bit interface, not the GB count.")
 
     print("\n-- 2. why more arrays does not fix it --")
     print(f"\n  {'arrays':>7} {'batch':>6} {'tok/s':>7} {'DRAM needed':>12}")
