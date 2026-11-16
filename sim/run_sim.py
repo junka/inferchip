@@ -42,14 +42,17 @@ def main() -> int:
                str(ROOT / "rtl/l2_chain.sv"),
                str(ROOT / "rtl/tile_seq.sv"),
                str(ROOT / "rtl/l2_cache.sv"),
-               str(ROOT / "rtl/l2_chain_cached.sv")]
+               str(ROOT / "rtl/l2_chain_cached.sv"),
+               str(ROOT / "rtl/fp4_pe.sv")]
     top = os.environ.get("TOP", "sys_array")
     kblock = int(os.environ.get("K_BLOCK", "16"))
     build_dir = ROOT / "sim" / "build" / f"{top}_s{side}"
     build_dir.mkdir(parents=True, exist_ok=True)
 
     runner = get_runner(sim)
-    params = {"S": side}
+    # fp4_pe is a single PE: it has W_ACC but no S, so the array-wide default
+    # would be an elaboration error rather than a harmless extra parameter.
+    params = {} if top == "fp4_pe" else {"S": side}
     if top not in ("tile_sram", "a_broadcast", "l2_loader", "l2_cache", "l2_chain_cached"):
         params["W_ACC"] = 32
     if top in ("array_tile", "array_layer", "tile_sram", "multi_array"):

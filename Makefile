@@ -87,6 +87,14 @@ sim-gemv:
 	TOP=tile_sram TEST_MODULE=test_tile_sram_gemv R_SPLIT=2 ARRAY_S=8 K_BLOCK=32 N_KB=3 $(PY) sim/run_sim.py
 	TOP=tile_sram TEST_MODULE=test_tile_sram_gemv R_SPLIT=4 ARRAY_S=8 K_BLOCK=32 N_KB=3 $(PY) sim/run_sim.py
 
+# The FP4 e2m1 PE, checked bit-exact against model/precision.py.
+#
+# Not `sim-all`: this is the first bench whose golden model is the numeric
+# contract rather than a second transcription of it, and it is the one that
+# decides whether the other benches keep their `==` assertions.
+sim-fp4-pe:
+	TOP=fp4_pe TEST_MODULE=test_fp4_pe $(PY) sim/run_sim.py
+
 # The whole GEMV chain, one output row instead of S rows.
 sim-gemv-e2e:
 	TOP=array_layer TEST_MODULE=test_array_layer_gemv R_SPLIT=2 ARRAY_S=8 K_BLOCK=32 N_KB=3 $(PY) sim/run_sim.py
