@@ -57,6 +57,33 @@ datapaths, in ascending cost:
 or a parallel universe.** That is the first decision to make, and it should be
 made explicitly rather than by whoever writes the multiplier.
 
+### Decided by measurement: FP4, not int4
+
+`make accuracy` now runs both grids, so this is no longer an argument.
+At equal 4-bit storage, block 32, on outlier-bearing weights:
+
+| format | rel err | why |
+|---|---|---|
+| int4 symmetric (uniform over [-7,7]) | 1.78e-01 | one step for every magnitude |
+| FP4 e2m1 ([0,.5,1,1.5,2,3,4,6]) | **1.56e-01** | dense near zero, sparse at top |
+
+FP4 is **12% lower**. With outlier-bearing weights most values are small, so
+the dense end of e2m1 spends its codes where the mass is. The margin is modest,
+not the 2x a mantissa-count argument suggests — int4's linear grid is a decent
+approximation, it just cannot spend codes unevenly.
+
+This is **data-dependent**: on data whose values sit near the block maximum,
+int4's uniformity would win. The ranking is measured, not general.
+
+Two consequences for the datapath:
+
+- `model/precision.py` is **the contract**, not a parallel universe. Candidate
+  (1) — int4 × int4 → int32 — is out on accuracy, so the multiplier really does
+  have to decode e2m1, and the PE is the costly variant.
+- The mixed shape (int4 weights + int8 activations) is **not** a compromise:
+  at 6 bits it lands within 3% of all-FP4 at 4 bits. Two extra bits buy
+  essentially nothing because the weights are the binding term.
+
 ## 3. What breaks in the model
 
 Cheaper than RTL, but it determines whether the 4-bit claim is real:
@@ -136,13 +163,15 @@ tolerance, and each bench needs to say *why* its tolerance is what it is.
   update-to-stream ratio) is an assumption, not this model's number.
 - **Which FP4 variant.** `precision.py` implements MX (E8M0 shared block
   exponent) and mentions NVFP4 (FP8 block scale). They are different hardware.
+  Measured cost of the E8M0 scale over an exact one: **1.36x the error** — the
+  price of a barrel shift instead of a scale multiplier.
 - **Whether the array should instead be reshaped** (m-blocking at batch > 1),
   which needs no new numeric contract at all.
 
 ## 6. Recommended order of work, if this is picked up
 
-1. **Decide int4-vs-FP4** (§2). Everything downstream depends on it and it is
-   a one-line answer with a large blast radius.
+1. ~~Decide int4-vs-FP4~~ (§2) — **done, and FP4 wins.** Measured at equal
+   width, 12% lower error on outlier data. So the PE must decode e2m1.
 2. ~~Add the accuracy chain to the model (§3)~~ — **done**, `make accuracy`.
    Per-block and through a residual proxy; the remaining unknown is the
    update-to-stream ratio.

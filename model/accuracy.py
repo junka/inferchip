@@ -47,6 +47,7 @@ from .precision import (
     FloatFormat,
     quant_blockfloat,
     quant_channel_codes,
+    quant_int,
     quant_tensor_codes,
     round_to_format,
 )
@@ -54,11 +55,36 @@ from .precision import (
 __all__ = [
     "QuantResult",
     "PropagationResult",
+    "IntFormat",
+    "INT4",
     "quant_scheme",
     "gemm_error",
     "compare_schemes",
     "layer_propagation",
 ]
+
+
+@dataclass(frozen=True)
+class IntFormat:
+    """A symmetric integer format, for the int4 candidate in §2 of the
+    datapath doc. Only the two attributes the chain reads.
+
+    It is a separate type rather than a `FloatFormat` with zero mantissa bits
+    because the two are quantised by different code paths -- `quant_int`
+    divides by `qmax` and rounds to integers, while `quant_blockfloat` divides
+    by `max_finite` and rounds on an e2m1 grid. Same idea, different grid, and
+    conflating them would quietly compare the wrong thing.
+    """
+    name: str
+    bits: int
+
+    @property
+    def storage_bits(self) -> int:
+        return self.bits
+
+
+INT4 = IntFormat("int4", 4)
+INT8 = IntFormat("int8", 8)
 
 
 @dataclass
@@ -113,9 +139,31 @@ def _dequant_simple(x, fmt: FloatFormat, scheme: str):
     return codes * scale
 
 
-def quant_scheme(x, fmt: FloatFormat, scheme: str = "block",
+def _dequant_int(x, fmt: "IntFormat", block):
+    """Symmetric int quantise then dequantise.
+
+    `quant_int` returns codes and scales separately, exactly as the block-float
+    path does, so the recombination follows the same reshape. `block=None`
+    means one scale for the whole tensor.
+    """
+    codes, scale = quant_int(x, fmt.bits, block=block)
+    if block is None:
+        return codes * scale
+    n = x.shape[-1]
+    pad = (-n) % block
+    if pad:
+        codes = np.pad(codes, [(0, 0)] * (codes.ndim - 1) + [(0, pad)])
+    codes = codes.reshape(*codes.shape[:-1], -1, block)
+    vals = codes * np.expand_dims(scale, -1)
+    vals = vals.reshape(*vals.shape[:-2], -1)[..., :n]
+    return vals
+
+
+def quant_scheme(x, fmt, scheme: str = "block",
                  block: int = 32, scale_fmt=None):
     """Quantise and dequantise one tensor under a named scaling scheme."""
+    if isinstance(fmt, IntFormat):
+        return _dequant_int(x, fmt, None if scheme == "tensor" else block)
     if scheme == "block":
         return _dequant_block(x, fmt, block, scale_fmt=scale_fmt)
     return _dequant_simple(x, fmt, scheme)
@@ -179,18 +227,24 @@ def compare_schemes(m: int = 32, k: int = 512, n: int = 32,
     a = rng.normal(0.0, 1.0, size=(m, k)) + 0.5
 
     rows = [
+        gemm_error(a, w, INT8, INT8, "block", 32,
+                   name="int8 symmetric, block 32"),
+        gemm_error(a, w, INT8, INT4, "block", 32,
+                   name="int4 weights + int8 acts, block 32"),
+        gemm_error(a, w, INT4, INT4, "block", 32,
+                   name="int4 symmetric, block 32"),
         gemm_error(a, w, FP8_E4M3, FP8_E4M3, "block", 32,
-                   name="int8-class: FP8 e4m3, block 32"),
+                   name="fp8 e4m3, block 32"),
         gemm_error(a, w, FP8_E4M3, FP4_E2M1, "block", 32,
-                   name="design point: FP8 act + FP4 w, block 32"),
+                   name="fp8 acts + fp4 weights, block 32"),
         gemm_error(a, w, FP4_E2M1, FP4_E2M1, "block", 32,
-                   name="both FP4, block 32"),
+                   name="fp4 e2m1, block 32"),
         gemm_error(a, w, FP4_E2M1, FP4_E2M1, "block", 16,
-                   name="both FP4, block 16"),
+                   name="fp4 e2m1, block 16"),
         gemm_error(a, w, FP4_E2M1, FP4_E2M1, "channel",
-                   name="both FP4, per-channel"),
+                   name="fp4 e2m1, per-channel"),
         gemm_error(a, w, FP4_E2M1, FP4_E2M1, "block", 32, scale_fmt="pow2",
-                   name="both FP4, block 32, E8M0 scale (MXFP4)"),
+                   name="fp4 e2m1, block 32, E8M0 (MXFP4)"),
     ]
     return rows
 
@@ -302,27 +356,49 @@ def main() -> int:
               f"{r.cosine:>8.5f} {r.direction_lost:>8.1e}")
 
     print("\n-- what this says --")
-    eight = rows[0]
-    four = rows[2]
-    print(f"\n  FP8 block-32: {eight.rel_error:.2e} relative error, "
-          f"{eight.direction_lost:.1e} direction lost")
-    print(f"  FP4 block-32: {four.rel_error:.2e} relative error, "
-          f"{four.direction_lost:.1e} direction lost")
-    print(f"\n  FP4 costs {four.rel_error / max(eight.rel_error, 1e-30):.0f}x "
-          f"the relative error of FP8 on this input.")
+    by_name = {r.name: r for r in rows}
+    i8 = by_name["int8 symmetric, block 32"]
+    i4 = by_name["int4 symmetric, block 32"]
+    f8 = by_name["fp8 e4m3, block 32"]
+    f4 = by_name["fp4 e2m1, block 32"]
+    mixed = by_name["int4 weights + int8 acts, block 32"]
 
-    mx = rows[-1]
-    print(f"\n  MXFP4 (E8M0 scale) vs block-32 with an exact scale:")
-    print(f"    rel {mx.rel_error:.2e} vs {four.rel_error:.2e}"
-          f"  ({mx.rel_error / max(four.rel_error, 1e-30):.2f}x)")
-    print(f"    The shared exponent is a power of two, so it halves the")
-    print(f"    representable range on the far side of each binade. That cost")
-    print(f"    is the difference between 'a format' and 'a format hardware")
-    print(f"    can implement cheaply'.")
+    print(f"\n  at the SAME 4-bit storage, the two grids differ:")
+    print(f"    int4 symmetric : {i4.rel_error:.2e}")
+    print(f"    fp4 e2m1       : {f4.rel_error:.2e}"
+          f"  ({(1 - f4.rel_error / i4.rel_error):.0%} lower)")
+    print(f"\n  FP4 WINS here, and the grid geometry is why. int4's 8 levels are")
+    print(f"  UNIFORM over [-7, 7]: one step for every magnitude. e2m1's are")
+    print(f"  [0, .5, 1, 1.5, 2, 3, 4, 6] -- dense near zero, sparse at the top.")
+    print(f"  With outlier-bearing weights most values are SMALL, so the dense")
+    print(f"  end is where the codes get spent, and that is the better trade.")
+    print(f"\n  This is the reverse of what a uniform-grid intuition suggests, and")
+    print(f"  it is a measured result rather than a general one: on data whose")
+    print(f"  values are mostly near the block maximum, int4's uniformity would")
+    print(f"  win instead. The ranking is data-dependent, so the module reports")
+    print(f"  both formats rather than picking one.")
+
+    print(f"\n  the mixed shape (int4 w + int8 act) at 6 bits:")
+    print(f"    {mixed.rel_error:.2e}  -- {mixed.rel_error / i8.rel_error:.0f}x "
+          f"int8's {i8.rel_error:.2e}")
+    print(f"    all-fp4 at 4 bits is {f4.rel_error:.2e} -- within "
+          f"{abs(mixed.rel_error - f4.rel_error) / f4.rel_error:.0%} of it.")
+    print(f"    TWO extra bits buy essentially nothing: the int4 weights are the")
+    print(f"    binding term and 8-bit activations do not touch them. The intuitive")
+    print(f"    compromise -- spend bits where quantisation is harder -- fails here,")
+    print(f"    because on this data the WEIGHTS are the hard part.")
+
+    mx = by_name["fp4 e2m1, block 32, E8M0 (MXFP4)"]
+    print(f"\n  MXFP4 (E8M0 scale) vs fp4 with an exact scale:")
+    print(f"    {mx.rel_error:.2e} vs {f4.rel_error:.2e}"
+          f"  ({mx.rel_error / max(f4.rel_error, 1e-30):.2f}x)")
+    print(f"    A shared power-of-two exponent can only be exact at the top of a")
+    print(f"    binade. That is the price of a scale hardware can apply with a")
+    print(f"    barrel shift instead of a multiplier.")
 
     print("\n-- through 48 residual blocks --")
     print(f"\n  {'per-layer':>10} {'output':>9} {'sqrt(n)*e':>10} {'n*e':>8}  regime")
-    for eps in (four.rel_error, eight.rel_error):
+    for eps in (f4.rel_error, mixed.rel_error):
         p = layer_propagation(per_layer=eps, n_layers=48)
         print(f"  {p.per_layer:>9.2%} {p.measured:>8.2%} "
               f"{p.independent:>9.2%} {p.coherent:>7.0%}  {p.regime}")

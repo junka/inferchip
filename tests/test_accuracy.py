@@ -92,9 +92,9 @@ def test_fp4_costs_about_six_times_the_error_of_fp8():
     are wide on purpose -- this asserts the ORDER OF MAGNITUDE, not a fitted
     constant, because the exact ratio depends on the random draw.
     """
-    rows = {r.bits: r for r in compare_schemes()}
-    fp8 = rows[8.0]
-    fp4 = rows[4.0]
+    rows = {r.name: r for r in compare_schemes()}
+    fp8 = rows["fp8 e4m3, block 32"]
+    fp4 = rows["fp4 e2m1, block 32"]
     ratio = fp4.rel_error / fp8.rel_error
     assert 2.0 < ratio < 20.0, (
         f"FP4/FP8 error ratio is {ratio:.1f}x; the published expectation for "
@@ -109,10 +109,9 @@ def test_finer_blocks_beat_coarser_blocks():
     for each outlier. If this does not hold, the block scaling is not doing
     what it claims.
     """
-    rows = [r for r in compare_schemes() if r.bits == 4.0]
-    by_name = {r.name: r for r in rows}
-    b16 = by_name["both FP4, block 16"]
-    b32 = by_name["both FP4, block 32"]
+    by_name = {r.name: r for r in compare_schemes()}
+    b16 = by_name["fp4 e2m1, block 16"]
+    b32 = by_name["fp4 e2m1, block 32"]
     assert b16.rel_error < b32.rel_error, (
         f"block 16 ({b16.rel_error:.3e}) did not beat block 32 "
         f"({b32.rel_error:.3e}); block scaling may not be applied")
@@ -126,8 +125,8 @@ def test_e8m0_scale_costs_more_than_an_exact_scale():
     The difference is small but real and must have the right sign.
     """
     rows = {r.name: r for r in compare_schemes()}
-    exact = rows["both FP4, block 32"]
-    mx = rows["both FP4, block 32, E8M0 scale (MXFP4)"]
+    exact = rows["fp4 e2m1, block 32"]
+    mx = rows["fp4 e2m1, block 32, E8M0 (MXFP4)"]
     assert mx.rel_error > exact.rel_error, (
         "a power-of-two scale should never beat an exact one")
 
@@ -140,8 +139,8 @@ def test_per_channel_is_worse_than_block_scaling_on_outliers():
     code paths rather than the same one under two names.
     """
     rows = {r.name: r for r in compare_schemes()}
-    ch = rows["both FP4, per-channel"]
-    blk = rows["both FP4, block 32"]
+    ch = rows["fp4 e2m1, per-channel"]
+    blk = rows["fp4 e2m1, block 32"]
     assert ch.rel_error > blk.rel_error, (
         "per-channel should be coarser than block-32 on outlier data")
 
@@ -187,3 +186,59 @@ def test_larger_block_updates_push_the_error_toward_the_independent_bound():
     assert large.measured < large.independent * 1.5, (
         f"{large.measured:.2%} exceeds even the independent bound by a wide "
         f"margin; the injection or the scaling is wrong")
+
+
+def test_fp4_beats_int4_at_the_same_bit_width_on_outliers():
+    """The int4-vs-FP4 decision, measured rather than argued.
+
+    Both store 4 bits. e2m1's grid is dense near zero ([0,.5,1,1.5,2,3,4,6]);
+    int4's is uniform over [-7,7]. On outlier-bearing weights most values are
+    small, so the dense end is where codes get spent -- and FP4's error is
+    measurably lower.
+
+    The margin is modest (~12%), not the 2x that a mantissa-count argument
+    would suggest, because int4 has no exponent and therefore no way to spend
+    its codes unevenly. That is the trade: FP4 needs a decoder, int4 needs a
+    wider accumulator, and on this data the decoder buys 12% accuracy.
+    """
+    rows = {r.name: r for r in compare_schemes()}
+    i4 = rows["int4 symmetric, block 32"]
+    f4 = rows["fp4 e2m1, block 32"]
+
+    assert i4.bits == f4.bits == 4.0, "the comparison must be at equal width"
+    assert f4.rel_error < i4.rel_error, (
+        f"int4 ({i4.rel_error:.3e}) beat fp4 ({f4.rel_error:.3e}) on outlier "
+        f"data; either the quantiser or the ranking claim changed")
+
+    ratio = i4.rel_error / f4.rel_error
+    assert ratio < 1.5, (
+        f"int4 is {ratio:.2f}x worse than fp4; the module claims ~12%, so a "
+        f"gap this large means one of the two grids is being applied wrong")
+
+
+def test_mixed_int4_int8_costs_two_bits_for_three_percent():
+    """int4 weights + int8 activations is a bad trade, and the numbers say so.
+
+    The mixed shape is the intuitive compromise: spend the extra bits where
+    the quantisation is harder. It does not work here. At 6 bits it lands
+    within 3% of all-FP4 at 4 bits -- so two bits of storage buy almost
+    nothing, because int4 weights are the binding term and 8-bit activations
+    do not touch it.
+
+    The assertion is two-sided on purpose. A one-sided "mixed is worse" would
+    have been wrong: mixed is 3% BETTER. The claim worth pinning is that the
+    improvement is negligible against a 50% storage increase.
+    """
+    rows = {r.name: r for r in compare_schemes()}
+    mixed = rows["int4 weights + int8 acts, block 32"]
+    all4 = rows["fp4 e2m1, block 32"]
+    i8 = rows["int8 symmetric, block 32"]
+
+    assert mixed.bits == 6.0, "the mixed shape should average 6 bits"
+    assert abs(mixed.rel_error - all4.rel_error) / all4.rel_error < 0.10, (
+        f"mixed ({mixed.rel_error:.3e}) and all-fp4 ({all4.rel_error:.3e}) "
+        f"differ by more than 10%; the 'two bits buy nothing' claim rests on "
+        f"them being close")
+    assert mixed.rel_error > i8.rel_error * 5, (
+        f"mixed is only {mixed.rel_error / i8.rel_error:.1f}x worse than int8; "
+        f"the module claims ~12x")
