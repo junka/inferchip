@@ -313,6 +313,58 @@ but a block boundary is also where the pipeline is already refilling (`2S-1`
 cycles of skew), so it may hide. That needs RTL and is the last piece of the
 block-scale question.
 
+### 4f. Built: `rtl/fp4_pe_block.sv` — zero cycles, and a depth that pipelines away
+
+`make sim-fp4-block`. §4b's "one extra multiply per 32 MACs and a serial
+dependency in the accumulate chain" is wrong on both counts, for a reason
+specific to what MX actually is.
+
+**The multiply does not exist.** MX's block scale is **E8M0 — a power of two**,
+so `scale * acc_blk` is a **barrel shift**. The 3.1%-of-MACs multiply was never
+a multiply.
+
+**The cycles do not exist either.** The rescale rides the `clear_in` cycle,
+which the array already spends marking a block boundary. Measured: `n_blocks x
+BLOCK` MACs plus **one drain per row** — not one cycle per boundary. That drain
+is the drain an int8 array already has when a tile finishes.
+
+Two bugs the bench found, both of which produced *plausible* numbers:
+
+* **The scale was one block late.** At a boundary `acc_blk` holds the previous
+  block's sum, but the live `scale_exp` is the *next* block's exponent. The
+  first version scaled every block by its successor's and returned 16.0 where
+  12.0 was correct. Fixed by latching the exponent with the block, so the scale
+  travels with the data rather than with the cycle — what §4b had already
+  written down as a requirement, but the RTL did not do.
+* **`clear_in` is not `start_in`.** It marks both "tile start" and "block
+  boundary", and `acc_row` must **zero** at the first and **accumulate** at the
+  second. Without the distinction the array carries the previous tile's rows
+  into the next — wrong, and not visibly wrong.
+
+**The real cost was depth, and it pipelines away.** The shift-then-saturate
+chain measured **16 levels**, making the PE 49 deep — longer than a whole
+layer's sequencer at 43, and marginal at 1.5 GHz (49 x 11-18 ps = 539-882 ps
+against a 667 ps budget). But a boundary is **32 MAC cycles apart** and the
+array refills for `2S-1 = 255` cycles after one, so nothing reads `acc_row` in
+between: the rescale was never obliged to finish in one cycle.
+
+Split into capture → shift/saturate → add (`make timing`, sky130, Yosys ltp):
+
+| module | depth | cells |
+|---|---|---|
+| `mac_pe` (int8) | 36 | 675 |
+| `fp4_pe` | **33** | 433 |
+| `fp4_pe_block`, one cycle | 49 | 1695 |
+| `fp4_pe_block`, pipelined | **34** | 1800 |
+
+FP4's decode is **cheaper than int8's multiply** — that part of §2's impact
+list was pessimism. And at 34 the block-scaled PE sits below both `array_layer`
+(42) and `tile_seq` (43), so it does not touch the critical path.
+
+**So the block scale costs: no accuracy** (>=12 fractional bits, §4d), **no
+state** (two accumulators, §4e), **no cycles and no depth** (§4f). What remains
+is §4c's structural tension — microscaling wants a short block, the systolic
+array wants a long one — and that is a tiling question, not a PE one.
 ## 5. What this does NOT decide
 
 - **Whether 4-bit is worth it.** The L2 argument says it makes R=2 affordable
@@ -325,12 +377,10 @@ block-scale question.
   price of a barrel shift instead of a scale multiplier.
 - **Whether the array should instead be reshaped** (m-blocking at batch > 1),
   which needs no new numeric contract at all.
-- **What the block scale costs in cycles (§4b/§4e).** The *state* cost is now
-  known and small: two accumulators, 128 KB at S=128, not 5 MB. The *cycle*
-  cost is still uncharged — nothing in the model or the RTL pays for the
-  multiply-add at each block boundary, so every FP4 throughput figure still
-  assumes it is free. Whether it hides in the `2S-1` skew window is the open
-  RTL question.
+- ~~What the block scale costs (§4b)~~ — **settled, and it is cheap.** No
+  accuracy cost given ≥12 fractional bits (§4d), two accumulators rather than
+  80 (§4e), and neither cycles nor depth once pipelined (§4f: 34 levels, below
+  `array_layer`'s 42). What it does *not* fix is §4c's tiling tension.
 - **What block length is right (§4c).** Microscaling wants 32, the systolic
   skew wants 256, and the gap between them is 4.49x in cycles.
 
@@ -345,12 +395,17 @@ block-scale question.
    tolerance list §4 budgeted does not exist.
 4. **Only then** the mesh and the feeder, whose changes are mechanical once the
    PE is settled.
-5. ~~Resolve the block scale (§4b)~~ — **mostly done.** §4d shows the
-   accumulation order is free and only truncation costs, needing ≥12 fractional
-   bits. §4e shows the state is two accumulators, not 80. What remains is the
-   *cycle* cost of the per-block multiply-add, which needs RTL. §4c's 4.49x
-   skew penalty for a long block is the alternative if that comes back
-   expensive.
+5. ~~Resolve the block scale (§4b)~~ — **done.** §4d (order free, ≥12 fractional
+   bits), §4e (two accumulators, not 80), §4f (no cycles; pipelined depth 34).
+   The one thing the block scale does still impose is §4c's tiling tension:
+   4.49x in cycles for block-32 vs block-256, which the mesh and feeder section
+   has to reconcile.
+
+**The next real piece of work is item 4**: the mesh and the feeder for the FP4
+datapath. The PE is settled, so those changes are mechanical — a nibble-packed
+feeder word and a decoded-operand mesh — but the *block length* question (§4c)
+has to be answered at the same time, because a block-32 tile is 10x more tiles
+than a block-256 one and the tiling decides how much skew the layer pays.
 
 Step 2 turned out not to kill the path, which was the point of doing it first:
 the cost of finding out was an afternoon of numpy, and the alternative was a
