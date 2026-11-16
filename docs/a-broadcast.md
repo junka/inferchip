@@ -60,7 +60,7 @@ So `A` crosses DRAM **once per layer** and is duplicated **L2 → array**. The
 
 This matters because it moves the lever: multicast saves **L2 read bandwidth**,
 which `model/l2.py` already charges at 1.44 TB/s at batch 1 — right at the SRAM
-audit's supply ceiling of 962 B/cycle. Without broadcast the demand would be
+audit's supply ceiling of 1,920 B/cycle. Without broadcast the demand would be
 2,693 B/cycle, **2.8× over the ceiling**. So the block is not an optimisation;
 it is what makes the L2 budget close at all.
 

@@ -337,7 +337,9 @@ def main() -> int:
     print("\n  Weight bytes per token are FIXED in R (one m-tile, each byte read")
     print("  once), so a split moves the same data faster rather than moving")
     print("  more. The rate, not the traffic, is what the L2 port has to carry.")
-    print("  DRAM is not the wall: 8.2 TB/s is 5,467 B/cycle, above all three.")
+    print("  DRAM is not the wall at R=1 (5,467 B/cycle available vs 1,920),")
+    print("  but it IS at R=4, where the demand passes what the interface")
+    print("  delivers. The split hits the L2 port first, which is why R=1 is")
 
     demand = decode_l2_demand()[0]["bytes_per_cycle"]
     storage_mm2 = area_estimate(ChipConfig()).l2_sram_mm2

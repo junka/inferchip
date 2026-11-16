@@ -241,15 +241,18 @@ one m-tile, so each byte crosses L2→L1 once however the reduction is split.
 
 | R | B/cycle | B/cyc/mm² | vs A100 L2 | |
 |---|---|---|---|---|
-| 1 | 962 | 53.4 | 38% | buildable |
-| 2 | 1,924 | 106.9 | 76% | tight |
-| 4 | 3,848 | 213.8 | 153% | past a shipping L2 |
+| 1 | 1,920 | 106.7 | 76% | tight |
+| 2 | 3,840 | 213.3 | 152% | **past a shipping L2** |
+| 4 | 7,680 | 426.7 | 305% | far past |
 
-So **R=2 halves the margin** `docs/target.md` called "2.6× below a shipping
-part", and **R=4 removes it**. Precision moves the same number: 4-bit weights
-halve the rate, so "4-bit + R=2" is as comfortable as "int8 + R=1". Precision
-and split depth are coupled through the port, which the option tables did not
-say.
+> These doubled when the tile period was corrected from the serialised
+> `k_block + 2S - 1` to the gapless `k_block` (see `docs/target.md` §6). The
+> conclusion moves with them: **at int8 the split's ceiling is R=1**, not R=2.
+
+So at int8 the split's ceiling is **R=1** — R=2 alone is 152% of a shipping
+L2. Precision moves the same number: 4-bit weights halve the rate, so a split
+is affordable only once the operands are narrower. **Precision and split depth
+are coupled through the port**, which the option tables did not say.
 
 DRAM is not the wall — 8.2 TB/s is 5,467 B/cycle, above every row.
 

@@ -330,13 +330,14 @@ def main() -> int:
         v = "buildable" if row["buildable"] else "past a shipping L2"
         print(f"  {rr:>3} {row['bytes_per_cycle']:>9.0f} "
               f"{row['fraction_of_a100_l2']:>10.0%}  {v}")
-    print(f"\n  R=2 halves the margin docs/target.md called '2.6x below a")
-    print(f"  shipping part'; R=4 removes it. And PRECISION moves this too:")
-    print(f"  4-bit weights halve the rate, so '4-bit + R=2' is as comfortable")
-    print(f"  as 'int8 + R=1'. Precision and split depth are coupled through")
-    print(f"  the port, which the option table above does not show.")
-    print(f"\n  DRAM is not the constraint here: 8.2 TB/s is 5,467 B/cycle,")
-    print(f"  above every row.")
+    print(f"\n  So at int8 the split's ceiling is R=1: R=2 alone is 152% of a")
+    print(f"  shipping L2. PRECISION moves the same number -- 4-bit weights")
+    print(f"  halve the rate, so a split is affordable only once the operands")
+    print(f"  are narrower. Precision and split depth are coupled through the")
+    print(f"  port, which the option table above does not show.")
+    print(f"\n  DRAM is not the constraint at R=1: 8.2 TB/s is 5,467 B/cycle")
+    print(f"  against a demand of 1,920. It becomes one at R=4, where the")
+    print(f"  L2 requirement has already failed -- the port is the nearer wall.")
 
     print("\n-- 5. recommendation --")
     print(f"\n  This section used to say 'do 1 and 2 now' -- widen the port and")

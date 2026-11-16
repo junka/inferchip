@@ -86,7 +86,35 @@ def l2_bandwidth(n_arrays: int = 20, side: int = 128, k_block: int = 256,
     sb = side * k_block
     a_bytes = sb * act_bits / 8.0
     b_bytes = sb * weight_bits / 8.0
-    tile_period = k_block + 2 * side - 1
+    # ---- the period a k-block is delivered in ---------------------------
+    # This used to be `k_block + 2*side - 1`, which is the cost of a k-block
+    # that pays a full systolic fill AND drain. The feeder does not: buffers
+    # are triple-buffered so k-block i+1's fill overlaps k-block i's drain, and
+    # only the FIRST fill and LAST drain of a tile are exposed. That is the
+    # gapless reduction `rtl/tile_sram.sv` implements and `docs/rtl-layer.md`
+    # derives -- one tile costs `N_KB*k_block + 2*side - 1`, not
+    # `N_KB*(k_block + 2*side - 1)`.
+    #
+    # At S=128, k_block=256 the difference is exactly 2x, and it made this
+    # function report HALF the rate the interconnect must actually carry:
+    #
+    #   serialised period (old): 511 ->  962 B/cycle
+    #   gapless period (RTL):    256 -> 1920 B/cycle
+    #
+    # The RTL cross-check (S=8, K_BLOCK=32, N_KB=3, one tile, R=1, LD_WAYS=1):
+    #
+    #   measured                            147
+    #   gapless  N_KB*k_block + 2S-1        111
+    #   + first-block fill (K_BLOCK/ways)    32  = 143
+    #   + sequencer handshake                 4  = 147
+    #
+    # so the measured cost per k-block is k_block plus the fill/drain amortised
+    # over the whole tile -- NOT k_block + 2S-1 per k-block, which would have
+    # predicted 141 for the reduction alone and 173 with the fill.
+    #
+    # `tile_period` is kept as a name because callers and docs refer to it, but
+    # it is now the steady-state per-k-block period.
+    tile_period = k_block
     m_tiles = max(1, -(-m_tokens // side))
 
     if cache_weights is None:

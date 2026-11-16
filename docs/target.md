@@ -118,19 +118,37 @@ slice is amortised across them.
 
 | Scenario | B/cycle | TB/s | m_tiles |
 |---|---|---|---|
-| **decode, batch 1** | **962** | **1.44** | **1** |
-| decode, batch 32 | 962 | 1.44 | 1 |
-| prefill 256 | 513 | 0.77 | 2 |
-| prefill 1560 | 133 | 0.20 | 13 |
+| **decode, batch 1** | **1,920** | **2.88** | **1** |
+| decode, batch 32 | 1,920 | 2.88 | 1 |
+| prefill 256 | 1,026 | 1.54 | 2 |
+| prefill 1560 | 266 | 0.40 | 13 |
+
+> **These doubled.** The figures above were 962 / 513 / 133 until the tile
+> period was corrected. `model/l2.py` divided one k-block of traffic by
+> `k_block + 2*side - 1`, the cost of a k-block that pays a full systolic fill
+> **and** drain. The feeder does not pay that: buffers are triple-buffered, so
+> k-block *i+1*'s fill overlaps k-block *i*'s drain and only the first fill of a
+> tile is exposed — the gapless reduction `rtl/tile_sram.sv` implements. At
+> S=128, k_block=256 the true period is 256, not 511, so every rate here was
+> **half** what the interconnect must carry.
+>
+> Cross-checked against RTL: one tile at S=8/K_BLOCK=32/N_KB=3 measured 147
+> cycles against a gapless 111 + first-block fill 32 + 4 handshake.
 
 At decode there is **one** m-tile, so every weight byte crosses L2→L1 once per
 token. L2 demand is **7× higher at decode than at prefill** — the opposite of
 the intuition that streaming workloads are the easy case.
 
-**Is 1.44 TB/s buildable?** 962 B/cycle across 18 mm² of L2 is
-53 B/cycle/mm². An A100 L2 runs near 140, so this is **2.6× below a shipping
-part** — feasible, needing roughly 120 64-bit banks. Port area is 7–10 mm² on
-top of 18 mm² of storage: heavy overhead, but buildable.
+**Is 2.88 TB/s buildable?** 1,920 B/cycle across 18 mm² of L2 is
+107 B/cycle/mm². An A100 L2 runs near 140, so this is **1.3× below a shipping
+part** — tight, not comfortable. It needs roughly 240 64-bit banks, not the 120
+this section previously estimated, and port area scales with them: 14–20 mm² on
+top of 18 mm² of storage rather than 7–10.
+
+At int8 with a K-split of 2 the rate doubles again to 3,840 B/cycle — **152% of
+an A100's L2 density — so R=2 is not buildable in int8 at this design point.**
+That is a change to the previous conclusion, which held R=2 to be "tight but
+feasible" on the halved numbers.
 
 The binding issue is not L2's port count. It is that **at batch 1 L2 buys no
 bandwidth at all** — each weight byte is read exactly once, so L2 hides latency

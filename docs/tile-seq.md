@@ -66,7 +66,7 @@ matches the cheaper cost.
 ### The correction worth recording
 
 An earlier draft of this section claimed the wrong order costs **26× in L2
-bandwidth at prefill 4k (1,799 vs 70 B/cycle against a 962 ceiling)**. That was
+bandwidth at prefill 4k (1,799 vs 70 B/cycle against a supply ceiling)**. That was
 a **with-cache** figure. The chain has no cache, so both orders issue the *same
 total requests* — measured in RTL at M=16/N=16: A is 256 requests for 128 unique
 groups and B 256 for 64, whichever order is selected.

@@ -129,16 +129,26 @@ def test_split_raises_the_l2_rate_in_proportion():
         2 * r1["bytes_per_cycle"], rel=1e-9)
 
 
-def test_r2_is_buildable_but_r4_is_not():
-    """The decision boundary, stated as a number instead of an adjective.
+def test_the_split_runs_out_of_l2_at_r2_not_r4():
+    """The gapless period doubles the rate, and R=2 no longer fits.
 
-    docs/target.md calls the R=1 rate "2.6x below a shipping part". Halving the
-    speedup halves that margin, so R=2 is tight and R=4 is past what an A100's
-    L2 sustains per square millimetre.
+    This test previously asserted that R=2 was buildable and R=4 was not. That
+    was computed against a SERIALISED tile period (k_block + 2S - 1), which
+    overstated the time a k-block takes and therefore understated the rate by
+    exactly 2x. With the period the feeder actually delivers (k_block, because
+    fill and drain overlap across k-blocks), the numbers double:
+
+        R=1  1,920 B/cycle   76% of an A100 L2   buildable
+        R=2  3,840 B/cycle  152%                  NOT buildable
+
+    So the K-split's ceiling is R=1 at int8, and the "R=2 is tight but
+    feasible" reading was an artefact of the wrong denominator.
     """
     from model.throughput_target import l2_rate_under_split
-    assert l2_rate_under_split(1)["buildable"]
-    assert l2_rate_under_split(2)["buildable"]
-    assert not l2_rate_under_split(4)["buildable"]
-    # And R=2 must be the tight one, not the comfortable one.
-    assert l2_rate_under_split(2)["fraction_of_a100_l2"] > 0.6
+    assert l2_rate_under_split(1)["buildable"], (
+        "R=1 at int8 must still fit, or the design point has no memory at all")
+    assert not l2_rate_under_split(2)["buildable"], (
+        "R=2 at int8 should be past a shipping L2 once the gapless period is "
+        "used; if it passes, the period has regressed to the serialised form")
+    # And R=1 must be the tight case, not the comfortable one.
+    assert l2_rate_under_split(1)["fraction_of_a100_l2"] > 0.6
