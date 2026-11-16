@@ -121,28 +121,35 @@ def decode_rate(active_params_b: float, weight_bits: float,
     return bandwidth_tbs * 1e12 / bytes_per_token
 
 
-def same_model_comparison(weight_bits: float = 4.0) -> List[Dict[str, object]]:
+def same_model_comparison(weight_bits: float = 4.0,
+                          our_bw_tbs: float = 0.512
+                          ) -> List[Dict[str, object]]:
     """Both parts running the SAME model. The only fair comparison.
 
     Any other framing lets each side pick a workload that flatters it. This
     one fixes the model and lets bandwidth decide.
+
+    `our_bw_tbs` used to be the literal 0.512 in three places. That hardcoded
+    the LPDDR5X part, so this table could not describe the HBM4E design point
+    even when the rest of the project had moved to it -- and both parts were
+    labelled "ours".
     """
     llm = build_moe_llm()
     act = llm.active_params() / 1e9
-    ours = decode_rate(act, weight_bits, 512 / 1e3)
+    ours = decode_rate(act, weight_bits, our_bw_tbs)
     theirs = decode_rate(act, weight_bits, B300["bandwidth_tbs"])
     return [
         {"model": "38B MoE (this design's target)",
          "active_b": act, "ours_tps": ours, "b300_tps": theirs,
          "ratio": theirs / ours},
         {"model": "200B MoE", "active_b": 20.0,
-         "ours_tps": decode_rate(20.0, weight_bits, 0.512),
+         "ours_tps": decode_rate(20.0, weight_bits, our_bw_tbs),
          "b300_tps": decode_rate(20.0, weight_bits, 8.0),
-         "ratio": 8.0 / 0.512},
+         "ratio": 8.0 / our_bw_tbs},
         {"model": "700B MoE", "active_b": 40.0,
-         "ours_tps": decode_rate(40.0, weight_bits, 0.512),
+         "ours_tps": decode_rate(40.0, weight_bits, our_bw_tbs),
          "b300_tps": decode_rate(40.0, weight_bits, 8.0),
-         "ratio": 8.0 / 0.512},
+         "ratio": 8.0 / our_bw_tbs},
     ]
 
 
@@ -325,10 +332,31 @@ def main() -> int:
     for r in same_model_comparison():
         print(f"  {r['model']:<28} {r['ours_tps']:>8.0f} "
               f"{r['b300_tps']:>9.0f} {r['ratio']:>5.1f}x")
-    print(f"\n  On a 38B MoE: {decode_rate(act, 4.0, 0.512):.0f} vs "
+    # Imported here, not at module scope: hbm4_design_point imports THIS module
+    # for the HBM stack constants, so a top-level import is circular.
+    from .hbm4_design_point import array_ceiling, decode_ceiling
+
+    our_tbps = ours.bandwidth_tbs
+    print(f"\n  On a 38B MoE: {decode_rate(act, 4.0, our_tbps):.0f} vs "
           f"{decode_rate(act, 4.0, 8.0):.0f} tok/s.")
-    print(f"  The gap is exactly the bandwidth ratio (15.6x), because decode")
+    print(f"  The gap is exactly the bandwidth ratio "
+          f"({B300['bandwidth_tbs'] / our_tbps:.1f}x), because decode")
     print(f"  reads the active weights and nothing else. Compute does not enter.")
+    print(f"\n  WHICH PART THIS IS: the table above is the LPDDR5X variant --")
+    print(f"  {our_tbps*1000:.0f} GB/s, {ours.hbm_gb:.0f} GB, {ours.tdp_w:.0f} W. The HBM4E design")
+    print(f"  point (8.2 TB/s, 256 GB) is a DIFFERENT part and is costed in")
+    print(f"  model/hbm4_design_point.py; it reaches {decode_ceiling(4.0):.0f} tok/s on")
+    print(f"  DRAM alone and {array_ceiling(1):.0f} array-bound. Comparing either against")
+    print(f"  B300 is fair; quoting one while the other is the design point is not.")
+    print(f"\n  AND THE LEG BETWEEN THEM IS THE POINT. At 8.2 TB/s the DRAM-bound")
+    print(f"  rate is {decode_rate(act, 4.0, 8.2):.0f} tok/s against B300's "
+          f"{decode_rate(act, 4.0, 8.0):.0f} -- the bandwidth gap CLOSES.")
+    print(f"  But the array only sustains {array_ceiling(1):.0f}, so the real HBM4E")
+    print(f"  part decodes at {array_ceiling(1):.0f} vs B300's ~3800, a "
+          f"{3800/array_ceiling(1):.1f}x gap that has")
+    print(f"  nothing to do with memory. Buying bandwidth moved the bottleneck")
+    print(f"  from the interface into the array, which is what docs/hbm4-design-point.md")
+    print(f"  section 1 says and what this table could not previously show.")
 
     print("\n-- 3. where we actually win: cost --")
     print(f"\n  {'':<20} {'tok/s':>8} {'$':>10} {'$/tok/s':>10} {'tok/s/W':>9}")

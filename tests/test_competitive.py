@@ -155,3 +155,25 @@ def test_exposure_count_grows_with_stack_count():
         assert area > n * 121.0 * 0.5, (
             f"{n} stacks laid out in {fp['w_mm']:.0f} x {fp['h_mm']:.0f} mm "
             f"cannot contain them")
+
+
+def test_the_comparison_says_which_part_it_is():
+    """`ours` means two different products depending on the bandwidth passed.
+
+    `same_model_comparison` hardcoded 0.512 TB/s in three places, so it could
+    only ever describe the LPDDR5X variant -- while `make dp` describes the
+    HBM4E design point. Both were labelled "ours" and nothing said which.
+
+    The numbers are the point: at 512 GB/s the gap to B300 is 15.6x and it is
+    a bandwidth gap; at 8.2 TB/s the DRAM-bound gap CLOSES to 1.0x, and what
+    remains is the 4.2x array limit. Same table, opposite conclusion.
+    """
+    from model.competitive import same_model_comparison
+    lpddr = same_model_comparison(our_bw_tbs=0.512)[0]
+    hbm = same_model_comparison(our_bw_tbs=8.2)[0]
+    assert lpddr["ours_tps"] < 500
+    assert hbm["ours_tps"] > 3000
+    assert hbm["ratio"] < 1.5, (
+        "at 8.2 TB/s the DRAM-bound rate should be within ~1x of B300's; if "
+        "not, the comparison is not following the bandwidth argument")
+    assert lpddr["ratio"] > 10
