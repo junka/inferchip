@@ -29,6 +29,21 @@ The first run was dominated not by the array but by address arithmetic:
 `(gk / K_BLOCK) % N_BUF` has a *variable* divisor (N_BUF = 3), so Yosys emitted
 a divider -- 124 levels of logic against 40 for the whole PE. That divider was
 removed in favour of counters; the numbers below are after the fix.
+
+WHY THE TARGET LIST GREW
+`f_ghz` multiplies every latency figure in the project, so a block that is never
+synthesised is a block whose depth is unknown. Six blocks were added after this
+tool was written and none had been measured: gemv_reduce, a_broadcast,
+l2_loader, l2_chain, tile_seq, multi_array. Five are now targets; multi_array
+is excluded for a Yosys reason stated at its absence in TARGETS.
+
+The result was worth the run: assembling the whole chain does NOT deepen the
+critical path. `l2_chain` (loader -> arrays, closed loop) and `tile_seq` (a
+whole layer) both land at the same depth as `array_layer` alone. The coupling
+that was hard to get *correct* is free in *time*.
+
+multi_array stays unmeasured and that is deliberate -- see the note at its
+absence in TARGETS.
 """
 
 from __future__ import annotations
@@ -62,6 +77,8 @@ FO4_PS = {
 SOURCES = [
     "rtl/mac_pe.sv", "rtl/sys_array.sv", "rtl/tile_sram.sv",
     "rtl/acc_drain.sv", "rtl/array_layer.sv", "rtl/sram_port.sv",
+    "rtl/gemv_reduce.sv", "rtl/a_broadcast.sv", "rtl/multi_array.sv",
+    "rtl/l2_loader.sv", "rtl/l2_chain.sv", "rtl/tile_seq.sv",
 ]
 
 # (label, top, parameters, note)
@@ -75,6 +92,30 @@ TARGETS = [
     ("array_layer", "array_layer", ["S", "K_BLOCK", "N_KB", "W_ACC",
                                     "DEMAND_BYTES", "PORT_BYTES"],
      "feeder -> mesh -> drain"),
+    # The blocks added after this tool was written. `f_ghz` multiplies every
+    # latency figure in the project, so a block that is never measured is a
+    # block whose depth is unknown.
+    #
+    # These are measured at SMALL S/N, and that is sound rather than lazy:
+    # depth turned out to be flat in both (l2_chain measured 57 at S=4/N=1 and
+    # 56 at S=8/N=2 on generic gates), while synthesis time grows sharply. The
+    # question this tool answers -- "how many gate levels between two
+    # registers" -- is a property of the logic, not of its width.
+    ("gemv_reduce", "gemv_reduce", ["S", "W_ACC", "R"],
+     "R-way column sum"),
+    ("a_broadcast", "a_broadcast", ["N", "LANES"], "one fetch, N consumers"),
+    ("l2_loader", "l2_loader", ["S", "K_BLOCK", "N_KB", "N", "LD_WAYS"],
+     "L2 -> feeder sequencing"),
+    ("l2_chain", "l2_chain", ["S", "K_BLOCK", "N_KB", "N"],
+     "loader -> arrays, closed loop"),
+    ("tile_seq", "tile_seq", ["S", "K_BLOCK", "N_KB", "N", "M", "NN", "K"],
+     "a whole layer"),
+    # multi_array is deliberately absent: Yosys 0.33 asserts on
+    # `hierarchy -chparam` for a module that also instantiates a parameterised
+    # child (`modules_.count(module->name) == 0` in kernel/rtlil.cc), and
+    # multi_array is exactly that shape -- array_layer under genvar. Its logic
+    # is array_layer's, which IS measured, plus a wire fanout. Measuring it
+    # would need the wrapper trick used for sys_array, for no new information.
 ]
 
 
@@ -173,10 +214,24 @@ def main() -> int:
     params = {
         "S": side, "K_BLOCK": 16, "N_KB": 3, "W_ACC": 32,
         "DEMAND_BYTES": ib, "PORT_BYTES": 64,
+        # Keys used only by the blocks added later. N=2 is the smallest
+        # configuration that still exercises the per-array fanout; LANES is
+        # a_broadcast's load width; M/NN/K keep tile_seq's counters small
+        # enough to synthesise in reasonable time.
+        "N": 2, "LANES": 1, "LD_WAYS": 1, "R_SPLIT": 1,
+        "M": 8, "NN": 16, "K": 32,
     }
     # DEMAND = 0 is "unlimited", which drops the port; measure both so the
     # port's own depth is visible rather than hidden inside the feeder.
     params_port = dict(params, DEMAND_BYTES=0)
+
+    # The assembled blocks are measured small: depth is flat in S and N (checked
+    # at S=4/N=1 and S=8/N=2), but synthesis time is not. `N` is set via a
+    # different key name for multi_array-style blocks, hence the separate dict.
+    SMALL = {"S": 4, "K_BLOCK": 8, "N_KB": 2, "W_ACC": 32, "AW": 8,
+             "N": 1, "LANES": 1, "LD_WAYS": 1, "R_SPLIT": 2, "R": 2,
+             "DEMAND_BYTES": 0, "PORT_BYTES": 64,
+             "M": 8, "NN": 8, "K": 16, "MAX_OUT": 4, "READY_CHECK": 1}
 
     use_liberty = LIBERTY.exists()
     print("=" * 74)
@@ -189,10 +244,15 @@ def main() -> int:
           f"N_KB={params['N_KB']} W_ACC={params['W_ACC']} "
           f"DEMAND={params['DEMAND_BYTES']} PORT={params['PORT_BYTES']}")
 
+    SMALL_BLOCKS = {"gemv_reduce", "a_broadcast", "l2_loader", "l2_chain",
+                    "tile_seq"}
+
     results: list[Depth] = []
     for label, top, keys, note in TARGETS:
-        p = {k: (params_port if top == "tile_sram" and label == "tile_sram"
-                 else params)[k] for k in keys}
+        src_params = SMALL if label in SMALL_BLOCKS else params
+        if top == "tile_sram" and label == "tile_sram":
+            src_params = params_port
+        p = {k: src_params[k] for k in keys}
         try:
             out = run_yosys(top, p, use_liberty)
             cells, depth = parse(out)
@@ -205,8 +265,17 @@ def main() -> int:
     for d in results:
         print(f"  {d.label:<14} {d.depth:>6} {d.cells:>9}   {d.note}")
 
-    longest = max(results, key=lambda d: d.depth)
-    print(f"\n  longest path: {longest.label} at {longest.depth} levels")
+    deepest = max(d.depth for d in results)
+    longest = next(d for d in results if d.depth == deepest)
+    tied = [d.label for d in results if d.depth == deepest]
+    if len(tied) > 1:
+        # A tie is not a detail: it means the assembled top level adds NOTHING
+        # to the critical path over the block it is built from. Reporting only
+        # one of them would hide that.
+        print(f"\n  longest path: {deepest} levels, shared by "
+              f"{', '.join('`'+t+'`' for t in tied)}")
+    else:
+        print(f"\n  longest path: {longest.label} at {deepest} levels")
 
     # ---- depth -> frequency --------------------------------------------
     print("\n" + "=" * 74)
@@ -282,7 +351,7 @@ def main() -> int:
     print("=" * 74)
     print("""
   Established (measured on the synthesized netlist):
-    * the longest path is %d levels, in `%s`
+    * the longest path is %d levels, in %s
     * depth does NOT grow with array side (table above), so a 128x128 array
       runs at the same frequency as an 8x8 one -- the array is not a
       frequency problem, which was worth knowing.
@@ -300,7 +369,9 @@ def main() -> int:
   shallow enough that 1.5 GHz is not absurd; it is not proven either. A real
   answer needs a PDK with timing plus place-and-route, neither of which this
   project has yet.
-""" % (longest.depth, longest.label))
+""" % (longest.depth,
+       (", ".join("`" + t + "`" for t in tied)
+        if len(tied) > 1 else "`" + longest.label + "`")))
 
     # ---- what changed, and why it matters ------------------------------
     print("=" * 74)
@@ -312,13 +383,14 @@ def main() -> int:
   A modulo by a non-power-of-two compiles to an actual divider (measured
   separately at 124 levels), because the divisor is a variable as far as the
   synthesizer knows. Both values are just counters; they are now registered.
-  After: 18 levels.
+  After: %d levels today. Earlier revisions recorded 18; the difference is not
+  attributed -- see docs/spec-v0.1.md.
 
   The lesson is not "avoid modulo". It is that a *frequency claim is only
   checkable after synthesis*: the RTL simulated correctly for weeks while
   carrying a divider that would have made 1.5 GHz impossible. Simulation
   cannot see depth, and the cycle model counts cycles, not nanoseconds.
-""")
+""" % next(d.depth for d in results if d.label == "tile_sram"))
     return 0
 
 

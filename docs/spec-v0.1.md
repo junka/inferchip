@@ -464,10 +464,43 @@ is stated as a labelled assumption with a sensitivity range.
 | Block | Depth (sky130 cells) | Cells | Note |
 |---|---|---|---|
 | `mac_pe` | 36 | 675 | multiplier + accumulator |
-| `tile_sram` | **8** | 13,416 | operand feeder |
+| `tile_sram` | **8** | 13,545 | operand feeder |
 | `sram_port` | 11 | 111 | credit accounting |
 | `acc_drain` | 4 | 2,852 | one row per cycle |
-| **`array_layer`** | **42** | 59,672 | feeder → mesh → drain |
+| `gemv_reduce` | 32 | 898 | R-way column sum |
+| `a_broadcast` | 11 | 114 | one fetch, N consumers |
+| `l2_loader` | 12 | 742 | L2 → feeder sequencing |
+| **`array_layer`** | **43** | 60,287 | feeder → mesh → drain |
+| `l2_chain` | 41 | 15,626 | loader → arrays, closed loop |
+| **`tile_seq`** | **43** | 16,285 | a whole layer |
+
+#### Assembling the chain costs no time
+
+Five blocks above `array_layer` were added after this measurement tool was
+written and **none had been synthesised**: `gemv_reduce`, `a_broadcast`,
+`l2_loader`, `l2_chain`, `tile_seq`. A sixth, `multi_array`, still is not, for a
+reason stated below.
+
+Measuring them answers a question the rest of the project depends on: does the
+closed loop — loader sequencing the buffers, arrays reporting readiness back —
+create a longer combinational path?
+
+**It does not.** `l2_chain` is 41 levels and `tile_seq` 43, against
+`array_layer`'s 43. The coupling that was difficult to get *correct* (see
+`docs/l2-chain.md`) is free in *time*: every loop between the blocks crosses a
+register, so the top level adds address adders, not depth.
+
+The caveat: `tile_seq` *ties* `array_layer` rather than sitting below it, so the
+two are now jointly the critical path. Any future change that deepens either --
+address generation in the sequencer, or the PE's accumulate -- moves the clock
+ceiling, and this table is where that shows up.
+
+**`multi_array` is deliberately not measured.** Yosys 0.33 asserts
+(`modules_.count(module->name) == 0`) on `hierarchy -chparam` for a module that
+also instantiates a parameterised child under a genvar — exactly its shape. Its
+logic is `array_layer`'s plus a wire fanout, and `array_layer` is measured, so
+the omission costs no information. It could be measured with the wrapper trick
+already used for `sys_array`, if that ever becomes worth doing.
 
 #### The finding: a modulo was the longest path in the chip
 
@@ -488,7 +521,14 @@ advancing in lockstep with `t_cycle`):
 buf_idx <= (buf_idx == NB - 2'd1) ? 2'd0 : buf_idx + 2'd1;
 ```
 
-Result: **109 → 18 levels**, and 21.4k → 18.1k cells.
+Result: **109 → 8 levels**, and 21.4k → 13.5k cells.
+
+> The 18 quoted in earlier revisions was measured before `tile_sram` grew the
+> read-mask and readiness ports. The current figure is 8, and the change is
+> **not attributed**: `READY_CHECK=1` costs one level (11 → 12) rather than
+> saving ten, so the difference must come from somewhere this project has not
+> pinned down. Recorded as an unexplained improvement rather than given a
+> plausible-sounding cause.
 
 > **Why this matters beyond the fix.** The RTL simulated correctly for weeks
 > while carrying a divider that would have made 1.5 GHz impossible. Simulation
@@ -499,16 +539,16 @@ Result: **109 → 18 levels**, and 21.4k → 18.1k cells.
 
 #### What the depth implies for the clock
 
-At 1.5 GHz the period is 667 ps. Spread over 42 levels that is **15.9 ps per
-level**. A public FO4 estimate at N5 is 11–18 ps, so 42 levels costs 462–756 ps
+At 1.5 GHz the period is 667 ps. Spread over 43 levels that is **15.5 ps per
+level**. A public FO4 estimate at N5 is 11–18 ps, so 43 levels costs 473–774 ps
 against a 667 ps budget:
 
-| Node | FO4 (ps) | Implied clock at depth 42 | 1.5 GHz? |
+| Node | FO4 (ps) | Implied clock at depth 43 | 1.5 GHz? |
 |---|---|---|---|
-| sky130 (130 nm) | 60–110 | 0.22–0.40 GHz | no |
-| N7 | 14–22 | 1.08–1.70 GHz | marginal |
-| N5 | 11–18 | 1.32–2.16 GHz | **marginal** |
-| N4 | 10–17 | 1.40–2.38 GHz | marginal |
+| sky130 (130 nm) | 60–110 | 0.21–0.39 GHz | no |
+| N7 | 14–22 | 1.06–1.66 GHz | marginal |
+| N5 | 11–18 | 1.29–2.11 GHz | **marginal** |
+| N4 | 10–17 | 1.36–2.33 GHz | marginal |
 
 So 1.5 GHz is *not absurd*, but it is **not established** either — it closes at
 the fast corner and misses at the slow corner. Treat it as a target, not a fact.

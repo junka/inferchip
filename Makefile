@@ -1,7 +1,7 @@
 PY ?= python3
 PYTEST ?= $(PY) -m pytest
 
-.PHONY: help budget area power cycles cycles-check edge-check sram-check timing sram-audit cache chain devmem capacity tps compete soc ladder hbm4 buy dp prefill gemv tma next synth synth-sky130 sim sim-tile sim-layer sim-reduce sim-gemv sim-gemv-e2e sim-ldways sim-abroadcast sim-multi sim-loader sim-chain sim-tiles seq-b3 sim-vl sim-vl-128 sim-all json test lint clean
+.PHONY: help budget area power cycles cycles-check edge-check sram-check timing sram-audit cache chain devmem capacity tps compete soc ladder hbm4 buy dp prefill gemv tma next synth synth-sky130 sim sim-tile sim-layer sim-reduce sim-gemv sim-gemv-e2e sim-ldways sim-abroadcast sim-multi sim-loader sim-chain sim-tiles sim-vl sim-vl-128 sim-all json test lint clean
 
 help:
 	@echo "infchip — stage 0 (model + spec)"
@@ -13,7 +13,7 @@ help:
 	@echo "  make cycles-check  measure RTL cycles vs the model (the closed loop)"
 	@echo "  make edge-check  measure tiling (edge) loss on RTL"
 	@echo "  make sram-check  measure SRAM bandwidth stalls on RTL"
-	@echo "  make timing   critical-path depth and the clock it implies"
+	@echo "  make timing   critical-path depth from PE to whole layer, and the clock"
 	@echo "  make sram-audit  SRAM capacity / area / bandwidth / shape"
 	@echo "  make cache    two-level memory: roles, latency, what is missing"
 	@echo "  make chain    L1 -> L2 -> DRAM -> DMA -> host, end to end"
@@ -172,6 +172,9 @@ sram-check:
 
 # Logic depth via Yosys ltp, and what clock it implies. This is where the
 # f_ghz = 1.5 assumption gets checked -- simulation cannot see nanoseconds.
+# ~4 minutes: ten blocks through Yosys + ABC, sky130 cell mapping. It grew from
+# five to ten because the chain and layer blocks had never been synthesised,
+# and a block whose depth is unknown is a block the f_ghz claim does not cover.
 timing:
 	$(PY) sim/run_timing.py
 
