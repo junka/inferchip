@@ -39,6 +39,30 @@ it exposes an array-side limit that the narrow interface had been hiding.
 > compute, so 974 was optimistic by exactly that factor. The conclusion is
 > unchanged — the ratio moves from 4.0× to 4.3×.
 
+## 1e. The K-split is array-solvable and memory-blocked
+
+The array is the design point's limit at 910 tok/s, and the GEMV K-split is
+implemented in RTL precisely to give it more useful rows at batch 1. It works —
+and it cannot be built in int8.
+
+| R | load ways | array ceiling | L2 read | vs A100 L2 density | buildable |
+|---|---|---|---|---|---|
+| 1 | 1 | 910 | 1,920 B/cyc | 76% | yes |
+| 2 | 1 | **910** | 1,920 | 76% | yes |
+| 2 | 2 | **1,656** | 3,840 | **152%** | **no** |
+| 4 | 4 | 2,805 | 7,680 | 305% | no |
+
+**R=2 doubles the array ceiling and needs 2× the L2 rate to do it.** The weight
+bytes per token are fixed (one m-tile, each byte read once); the split only
+makes them cross faster, so the rate scales with the speedup.
+
+**R=2 on the existing port gains nothing** — 910 either way — because the fill
+side becomes the limit. That is the RTL measurement: 130 cycles with `starve=31`
+against 147 at R=1.
+
+So the lever is **precision, not the split**. 4-bit weights halve the L2 rate,
+which puts 4-bit + R=2 at 76% — the same headroom int8 + R=1 has today.
+
 ## 2. More arrays does not fix it
 
 | Arrays | Batch | tok/s | DRAM needed |

@@ -218,3 +218,29 @@ def test_the_design_point_is_stitched_even_though_its_area_fits():
     fp = floorplan_fits_one_reticle(4, 11.0, die_side)
     assert fp["fits_one"] is False
     assert fp["reticles_by_shape"] >= 2.0
+
+
+def test_the_k_split_is_array_solvable_and_memory_blocked():
+    """The design point's central finding, in one assertion.
+
+    R=2 takes the array from 910 to 1,656 tok/s -- 1.8x -- and asks 152% of a
+    shipping L2's density to do it. So the split is implementable (it IS
+    implemented, in RTL) and unbuildable in int8.
+
+    R=2 on the EXISTING 1-wide port gains nothing at all, because the fill side
+    becomes the limit. That was measured in RTL: 130 cycles with starve=31
+    against 147 at R=1.
+    """
+    from model.throughput_target import l2_rate_under_split
+    r1 = array_ceiling(1, r_split=1, load_ways=1)
+    r2narrow = array_ceiling(1, r_split=2, load_ways=1)
+    r2wide = array_ceiling(1, r_split=2, load_ways=2)
+
+    assert r2narrow == pytest.approx(r1, rel=1e-9), (
+        "a split wider than the port must not raise the array ceiling")
+    assert r2wide > 1.5 * r1, "a fed split should give close to 2x"
+
+    assert l2_rate_under_split(1)["buildable"]
+    assert not l2_rate_under_split(2)["buildable"], (
+        "R=2 at int8 must be past a shipping L2, or the central finding is "
+        "wrong")

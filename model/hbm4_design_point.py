@@ -39,6 +39,7 @@ from typing import Dict, List
 from .area_power import ChipConfig, area_estimate, cost_estimate, tdp_estimate
 from .competitive import (HBM4_TBPS_PER_STACK, floorplan_fits_one_reticle,
                           hbm_at_our_capacity)
+from .throughput_target import l2_rate_under_split
 from .cycles import ArrayConfig, TileConfig, model_layer
 from .workload import build_moe_llm
 
@@ -75,8 +76,18 @@ def decode_ceiling(weight_bits: float = 4.0,
 
 
 def array_ceiling(batch: int = 1, n_arrays: int = 28, side: int = 128,
-                  k_block: int = 256, clock_ghz: float = 1.5) -> float:
-    """Tokens/s if the array were the only limit, over all decode GEMMs."""
+                  k_block: int = 256, clock_ghz: float = 1.5,
+                  r_split: int = 1, load_ways: int = 1) -> float:
+    """Tokens/s if the array were the only limit, over all decode GEMMs.
+
+    `r_split` is the GEMV K-split. It was not a parameter here, so every array
+    ceiling this project has quoted -- including the 910 tok/s design point --
+    was R=1. The split is implemented in RTL and is the whole reason the array
+    has idle rows at batch 1, so the ceiling has to be able to describe it.
+
+    `load_ways` caps it: the split is only clean while the load port is at
+    least as wide, which is what `cycles.py` charges.
+    """
     llm = build_moe_llm()
     total = 0.0
     for layer in llm.decode_layers():
@@ -84,7 +95,8 @@ def array_ceiling(batch: int = 1, n_arrays: int = 28, side: int = 128,
             continue
         r = model_layer(layer.name, batch, layer.k, layer.n,
                         ArrayConfig(side=side, clock_ghz=clock_ghz),
-                        TileConfig(k_block=k_block), n_arrays)
+                        TileConfig(k_block=k_block, load_ways=load_ways),
+                        n_arrays, r_split=r_split)
         total += r.cycles.compute_cycles
     if total <= 0:
         return 0.0
@@ -328,6 +340,28 @@ def main() -> int:
     print(f"\n  The real constraint is die PERIMETER, not interposer area: every")
     print(f"  stack needs its own 2048-bit PHY site on the die edge, and that is")
     print(f"  what four stacks cannot fit in one reticle's width.")
+
+    print("\n-- 1e. can the K-split rescue the array? no -- the L2 port stops it --")
+    print(f"\n  The split gives the array more useful rows at batch 1, and it is")
+    print(f"  implemented in RTL. What it also does is raise the L2 read rate,")
+    print(f"  because the same weight bytes must now cross faster.")
+    print(f"\n  {'R':>2} {'ways':>5} {'array':>7} {'L2 B/cyc':>9} {'vs A100':>8}  buildable")
+    for rr, ww in ((1, 1), (2, 1), (2, 2), (4, 4)):
+        arr = array_ceiling(1, r_split=rr, load_ways=ww)
+        l2 = l2_rate_under_split(min(rr, ww))
+        ok = "yes" if l2["buildable"] else "** NO **"
+        print(f"  {rr:>2} {ww:>5} {arr:>7.0f} "
+              f"{l2['bytes_per_cycle']:>9.0f} "
+              f"{l2['fraction_of_a100_l2']:>7.0%}  {ok}")
+    print(f"\n  R=2 with a 2-wide port reaches {array_ceiling(1, r_split=2, load_ways=2):.0f} tok/s -- "
+          f"1.8x the R=1")
+    print(f"  figure -- but asks 152% of a shipping L2's density. The split is")
+    print(f"  ARRAY-solvable and MEMORY-blocked in int8.")
+    print(f"\n  R=2 on the existing 1-wide port gains nothing (910 -> "
+          f"{array_ceiling(1, r_split=2, load_ways=1):.0f}): fill-bound, as the")
+    print(f"  RTL measured (130 cycles with starve=31 against 147 at R=1).")
+    print(f"\n  So precision is the lever, not the split: 4-bit halves the L2")
+    print(f"  rate, and '4-bit + R=2' lands at 76% -- comfortable.")
 
     print("\n-- 2. why more arrays does not fix it --")
     print(f"\n  {'arrays':>7} {'batch':>6} {'tok/s':>7} {'DRAM needed':>12}")
