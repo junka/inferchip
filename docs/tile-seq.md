@@ -190,6 +190,23 @@ The 265 idle cycles decompose per tile into ~26 + ~7:
 | loader finished, array still consuming its last k-block | ~26 |
 | drain handshake (`acc_drain` + state transitions) | ~7 |
 
+**Two different idle measures, and they are not the same thing.** The 43%
+above is array idle. A separate instrument — the loader's own `active` flag —
+gives, at M=8/N=16 (4 tiles):
+
+| | total | loader active | array consuming a filled buffer | genuinely idle |
+|---|---|---|---|---|
+| R=1 | 269 | 140 (52%) | 110 | 19 |
+| R=2 | 170 | 76 (45%) | 75 | 19 |
+
+The middle column is **not a stall**: the array is draining buffers the loader
+has already filled. The last column is the real idle, and it is **19 cycles at
+both R** — the K-split does not change it.
+
+That distinction matters when reading the earlier 43%: array-idle counts the
+drain as lost time, which it is for the *array*, but it is not time the loader
+could have used unless it were allowed to run into the next tile.
+
 Nothing overlaps **across** tiles. The loader's buffers are triple-buffered
 *within* one reduction (`docs/rtl-feed.md`), but a tile cannot begin loading
 until the previous tile's reduction has fully finished and drained.
