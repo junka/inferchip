@@ -72,6 +72,50 @@ Cheaper than RTL, but it determines whether the 4-bit claim is real:
   a 40B MoE's output versus int8? `precision.py` can quantise, but nothing
   chains quantise → GEMM → compare end to end.
 
+### Built: `model/accuracy.py`, `make accuracy`
+
+The chain now exists. Per-layer, on outlier-bearing weights:
+
+| scheme | bits | rel err | cosine |
+|---|---|---|---|
+| FP8 e4m3, block 32 | 8.0 | 2.69e-02 | 0.99964 |
+| **FP8 act + FP4 w (design point)** | 6.0 | **1.17e-01** | 0.99317 |
+| both FP4, block 32 | 4.0 | 1.56e-01 | 0.98778 |
+| both FP4, block 16 | 4.0 | 1.27e-01 | 0.99196 |
+| both FP4, per-channel | 4.0 | 3.38e-01 | 0.94467 |
+| both FP4, MXFP4 (E8M0) | 4.0 | 2.12e-01 | 0.97758 |
+
+Two results are properties of block scaling, not of the formats: the E8M0
+shared exponent costs 1.36x an exact block scale, and per-channel is 2.2x
+**worse** than block 32 on outliers (which is why microscaling replaced it).
+
+### The stack: 1.17% per block becomes a few percent at the output
+
+`layer_propagation()` pushes the per-block error through a residual stack.
+For 48 blocks at 1.17% per block:
+
+| update scale | output error |
+|---|---|
+| 0.05 | 0.40% |
+| 0.20 | 1.59% |
+| **0.50** | **3.48%** |
+| 1.00 | 5.84% |
+
+Both naive bounds are wrong. Independent errors would give `sqrt(48) x 1.17%
+= 8.1%`; coherent ones would give `48 x 1.17% = 56%`. The measurement sits
+**below both**, because most of the residual stream is the identity path and
+no GEMM quantises it.
+
+**The assumption this rests on** is the update scale — how large a block's
+contribution is against the stream. That is exactly what residual scaling in
+trained transformers is for, but it is an assumption about the model, not a
+measurement of it. At 4.2B active parameters and 48 layers the real figure is
+unknowable without running the model.
+
+The practical reading: FP4's per-block error does not obviously destroy the
+residual stream, so the path is worth continuing — but the surviving question
+is the update scale, and that is empirical.
+
 ## 4. The test surface, counted
 
 | kind | count | consequence |
@@ -87,8 +131,9 @@ tolerance, and each bench needs to say *why* its tolerance is what it is.
 ## 5. What this does NOT decide
 
 - **Whether 4-bit is worth it.** The L2 argument says it makes R=2 affordable
-  (76% vs 152%). It does not say the accuracy holds, and nothing in this
-  repository measures that yet.
+  (76% vs 152%). The accuracy chain now says the per-block error survives
+  dilution through a residual proxy — but that proxy's key parameter (the
+  update-to-stream ratio) is an assumption, not this model's number.
 - **Which FP4 variant.** `precision.py` implements MX (E8M0 shared block
   exponent) and mentions NVFP4 (FP8 block scale). They are different hardware.
 - **Whether the array should instead be reshaped** (m-blocking at batch > 1),
@@ -98,12 +143,14 @@ tolerance, and each bench needs to say *why* its tolerance is what it is.
 
 1. **Decide int4-vs-FP4** (§2). Everything downstream depends on it and it is
    a one-line answer with a large blast radius.
-2. **Add the accuracy chain to the model** (§3): quantise → GEMM → compare.
-   This needs no RTL and answers "does 4-bit hold" before any multiplier is
-   written. If it fails, the whole path is moot.
+2. ~~Add the accuracy chain to the model (§3)~~ — **done**, `make accuracy`.
+   Per-block and through a residual proxy; the remaining unknown is the
+   update-to-stream ratio.
 3. **Then one PE**, not the array: a single `mac_pe` variant with a bit-exact
    test against `precision.py`'s dequantised values.
 4. **Only then** the mesh and the feeder, whose changes are mechanical once the
    PE is settled.
 
-Step 2 is the cheapest and the most likely to change the plan.
+Step 2 turned out not to kill the path, which was the point of doing it first:
+the cost of finding out was an afternoon of numpy, and the alternative was a
+multiplier and a mesh built on an unexamined assumption.

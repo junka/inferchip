@@ -17,7 +17,12 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from model.accuracy import compare_schemes, gemm_error, quant_scheme
+from model.accuracy import (
+    compare_schemes,
+    gemm_error,
+    layer_propagation,
+    quant_scheme,
+)
 from model.precision import FP4_E2M1, FP8_E4M3, FP16
 
 
@@ -139,3 +144,46 @@ def test_per_channel_is_worse_than_block_scaling_on_outliers():
     blk = rows["both FP4, block 32"]
     assert ch.rel_error > blk.rel_error, (
         "per-channel should be coarser than block-32 on outlier data")
+
+
+def test_propagation_grows_with_layers_but_below_the_independent_bound():
+    """A per-block error does NOT reach the output unchanged, and does not
+    compound as sqrt(n)*eps either.
+
+    Both halves matter. If the output error equalled the per-layer error, the
+    residual path would be absorbing nothing and the stack would be one block
+    deep. If it hit sqrt(n)*eps, every block's error would be arriving intact
+    and the per-layer number would be the wrong thing to optimise.
+
+    The real stack sits below the independent bound because most of `h` is the
+    identity path, which no GEMM quantises.
+    """
+    p = layer_propagation(per_layer=0.0117, n_layers=48, d=64, seeds=4)
+    assert p.measured > p.per_layer * 1.5, (
+        f"output {p.measured:.2%} is barely above one block's "
+        f"{p.per_layer:.2%}; errors are not accumulating at all")
+    assert p.measured < p.independent * 0.9, (
+        f"output {p.measured:.2%} is at or above sqrt(n)*eps "
+        f"= {p.independent:.2%}; the residual dilution is not happening, so "
+        f"the per-layer figure would be optimistic rather than conservative")
+
+
+def test_larger_block_updates_push_the_error_toward_the_independent_bound():
+    """`update_scale` is the assumption the propagation result rests on.
+
+    A block that rewrites a larger fraction of the stream exposes more of the
+    stream to quantisation, so the output error rises toward sqrt(n)*eps. This
+    test exists so that assumption is visible: if someone changes the model to
+    assume bigger updates, this fails rather than silently reporting a better
+    number.
+    """
+    small = layer_propagation(per_layer=0.0117, n_layers=48,
+                              update_scale=0.05, d=64, seeds=4)
+    large = layer_propagation(per_layer=0.0117, n_layers=48,
+                              update_scale=1.0, d=64, seeds=4)
+    assert large.measured > small.measured * 2.0, (
+        f"update_scale 1.0 gave {large.measured:.2%} and 0.05 gave "
+        f"{small.measured:.2%}; a bigger block update must expose more error")
+    assert large.measured < large.independent * 1.5, (
+        f"{large.measured:.2%} exceeds even the independent bound by a wide "
+        f"margin; the injection or the scaling is wrong")
