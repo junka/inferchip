@@ -1,7 +1,7 @@
 PY ?= python3
 PYTEST ?= $(PY) -m pytest
 
-.PHONY: help budget area power cycles cycles-check edge-check sram-check timing sram-audit cache chain devmem capacity tps compete soc ladder hbm4 buy dp prefill gemv tma next synth synth-sky130 sim sim-tile sim-layer sim-reduce sim-gemv sim-gemv-e2e sim-ldways sim-abroadcast sim-multi sim-loader sim-chain sim-vl sim-vl-128 sim-all json test lint clean
+.PHONY: help budget area power cycles cycles-check edge-check sram-check timing sram-audit cache chain devmem capacity tps compete soc ladder hbm4 buy dp prefill gemv tma next synth synth-sky130 sim sim-tile sim-layer sim-reduce sim-gemv sim-gemv-e2e sim-ldways sim-abroadcast sim-multi sim-loader sim-chain sim-tiles seq-b3 sim-vl sim-vl-128 sim-all json test lint clean
 
 help:
 	@echo "infchip — stage 0 (model + spec)"
@@ -43,6 +43,7 @@ help:
 	@echo "  make sim-multi  N arrays: shared A, per-array B, lockstep"
 	@echo "  make sim-loader L2->array loader: sequencing + triple buffering"
 	@echo "  make sim-chain  the whole chain: L2 -> loader -> arrays, end to end"
+	@echo "  make sim-tiles  a whole layer: every output tile, in sequence"
 	@echo "  make gemv-b3  S=128 GEMV on b3 (needs 62 GB to verilate)"
 	@echo "  make sim-vl   Verilator C++ bench (S=8, scales to 128)"
 	@echo "  make sim-all  all RTL testbenches"
@@ -126,6 +127,19 @@ sim-chain:
 	TOP=l2_chain TEST_MODULE=test_l2_chain ARRAY_S=8 K_BLOCK=32 N_KB=3 N_ARR=2 LD_WAYS=2 $(PY) sim/run_sim.py
 	TOP=l2_chain TEST_MODULE=test_l2_chain ARRAY_S=8 K_BLOCK=32 N_KB=4 N_ARR=2 LD_WAYS=2 $(PY) sim/run_sim.py
 	TOP=l2_chain TEST_MODULE=test_l2_chain ARRAY_S=4 K_BLOCK=16 N_KB=3 N_ARR=4 LD_WAYS=2 $(PY) sim/run_sim.py
+
+# A whole layer. The first bench that runs MORE THAN ONE reduction, so it is
+# the first place tile geometry and per-tile state can be wrong.
+sim-tiles:
+	TOP=tile_seq TEST_MODULE=test_tile_seq ARRAY_S=4 K_BLOCK=16 N_KB=2 N_ARR=2 LAYER_M=8 LAYER_N=16 LAYER_K=32 $(PY) sim/run_sim.py
+	TOP=tile_seq TEST_MODULE=test_tile_seq ARRAY_S=4 K_BLOCK=16 N_KB=2 N_ARR=2 LD_WAYS=2 LAYER_M=8 LAYER_N=16 LAYER_K=32 $(PY) sim/run_sim.py
+	TOP=tile_seq TEST_MODULE=test_tile_seq ARRAY_S=4 K_BLOCK=16 N_KB=2 N_ARR=2 LAYER_M=16 LAYER_N=32 LAYER_K=32 $(PY) sim/run_sim.py
+	TOP=tile_seq TEST_MODULE=test_tile_seq ARRAY_S=4 K_BLOCK=16 N_KB=2 N_ARR=2 LAYER_M=6 LAYER_N=12 LAYER_K=32 $(PY) sim/run_sim.py
+
+# Does the tile test actually discriminate? Freezing b_base makes every n_tile
+# read column 0 and the test must fail. A test that cannot fail is not a test.
+sim-tiles-fault:
+	TOP=tile_seq TEST_MODULE=test_tile_seq ARRAY_S=4 K_BLOCK=16 N_KB=2 N_ARR=2 FAULT_FREEZE_B=1 $(PY) sim/run_sim.py || true
 
 gemv-b3:
 	sh sim/run_gemv_on_b3.sh

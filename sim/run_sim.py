@@ -39,7 +39,8 @@ def main() -> int:
                str(ROOT / "rtl/a_broadcast.sv"),
                str(ROOT / "rtl/multi_array.sv"),
                str(ROOT / "rtl/l2_loader.sv"),
-               str(ROOT / "rtl/l2_chain.sv")]
+               str(ROOT / "rtl/l2_chain.sv"),
+               str(ROOT / "rtl/tile_seq.sv")]
     top = os.environ.get("TOP", "sys_array")
     kblock = int(os.environ.get("K_BLOCK", "16"))
     build_dir = ROOT / "sim" / "build" / f"{top}_s{side}"
@@ -64,6 +65,18 @@ def main() -> int:
         params["R_SPLIT"] = int(os.environ.get("R_SPLIT", "1"))
     if top in ("tile_sram", "array_layer"):
         params["LD_WAYS"] = int(os.environ.get("LD_WAYS", "1"))
+    if top == "tile_seq":
+        params["K_BLOCK"] = kblock
+        params["N_KB"] = int(os.environ.get("N_KB", "2"))
+        params["N"] = int(os.environ.get("N_ARR", "2"))
+        params["LD_WAYS"] = int(os.environ.get("LD_WAYS", "1"))
+        params["M"] = int(os.environ.get("LAYER_M", "8"))
+        params["NN"] = int(os.environ.get("LAYER_N", "16"))
+        params["K"] = int(os.environ.get("LAYER_K", "32"))
+        # Element granularity: the bench compares element indices, not bytes.
+        params["ABPV"] = 1
+        params["BBPV"] = 1
+        params["FAULT_FREEZE_B"] = int(os.environ.get("FAULT_FREEZE_B", "0"))
     if top == "l2_chain":
         params["K_BLOCK"] = kblock
         params["READY_CHECK"] = int(os.environ.get("READY_CHECK", "1"))
@@ -102,7 +115,8 @@ def main() -> int:
                              "a_broadcast": "test_a_broadcast",
                              "multi_array": "test_multi_array",
                              "l2_loader": "test_l2_loader",
-                             "l2_chain": "test_l2_chain"}.get(
+                             "l2_chain": "test_l2_chain",
+                             "tile_seq": "test_tile_seq"}.get(
                                  top, "test_sys_array"))
     # cocotb only turns failures into a non-zero exit under pytest; here the
     # runner returns normally even when a testcase failed, so a bare
