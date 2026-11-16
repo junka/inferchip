@@ -39,11 +39,15 @@ static constexpr int W_ACC = 32;
 #ifndef P_R_SPLIT
 #define P_R_SPLIT 2
 #endif
+#ifndef P_LD_WAYS
+#define P_LD_WAYS 1
+#endif
 
 static constexpr int S = P_S;
 static constexpr int K_BLOCK = P_K_BLOCK;
 static constexpr int N_KB = P_N_KB;
 static constexpr int R_SPLIT = P_R_SPLIT;
+static constexpr int LD_WAYS = P_LD_WAYS;
 static constexpr int K = N_KB * K_BLOCK;
 static constexpr int N_BUF = 3;
 
@@ -122,18 +126,27 @@ int main(int argc, char** argv) {
         delete d;
         return 2;
     }
+    // LD_WAYS consecutive indices per cycle. Lane (w*S + bank) carries index
+    // ld_k+w for that bank, matching tile_sram's layout. ld_k must be
+    // word-aligned, which stepping by LD_WAYS guarantees.
+    int fill_cycles = 0;
     for (int kb = 0; kb < N_KB; ++kb) {
         const int sel = kb % N_BUF;
-        for (int k = 0; k < K_BLOCK; ++k) {
+        for (int k = 0; k < K_BLOCK; k += LD_WAYS) {
             d->ld_en = 1;
             d->ld_buf_sel = sel;
             d->ld_k = k;
-            std::vector<int8_t> av(S), bv(S);
-            for (int r = 0; r < S; ++r) av[r] = a_flat[r * K + kb * K_BLOCK + k];
-            for (int c = 0; c < S; ++c) bv[c] = b_flat[c * K + kb * K_BLOCK + k];
+            std::vector<int8_t> av(S * LD_WAYS), bv(S * LD_WAYS);
+            for (int w = 0; w < LD_WAYS; ++w)
+                for (int r = 0; r < S; ++r)
+                    av[w * S + r] = a_flat[r * K + kb * K_BLOCK + k + w];
+            for (int w = 0; w < LD_WAYS; ++w)
+                for (int c = 0; c < S; ++c)
+                    bv[w * S + c] = b_flat[c * K + kb * K_BLOCK + k + w];
             write_packed(d->ld_a_data, av);
             write_packed(d->ld_b_data, bv);
             tick(d);
+            ++fill_cycles;
         }
     }
     d->ld_en = 0;
@@ -162,7 +175,9 @@ int main(int argc, char** argv) {
     // pays a 2S-1 fill per output tile.
     const int kblocked = N_KB * (K_BLOCK + 2 * S - 1);
 
-    std::printf("\n  stream cycles        %d\n", stream_cycles);
+    std::printf("\n  fill cycles          %d  (%d indices / %d per cycle)\n",
+                fill_cycles, K, LD_WAYS);
+    std::printf("  stream cycles        %d\n", stream_cycles);
     std::printf("  expected (K/R+2S-1)  %d\n", expect_stream);
     std::printf("  k-blocked baseline   %d  -> %.2fx\n",
                 kblocked, static_cast<double>(kblocked) / expect_stream);

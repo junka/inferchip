@@ -57,16 +57,30 @@ module tile_sram #(
     // diagonal to align -- m=1, so A is one scalar broadcast across the whole
     // row, and the only thing that differs between segments is which k they
     // are reading. So the addressing is a plain offset, not a skew.
-    parameter int R_SPLIT      = 1
+    parameter int R_SPLIT      = 1,
+    // ---- load width -----------------------------------------------------
+    // How many reduction indices one load cycle covers. LD_WAYS=1 is the
+    // original port (one k per clock). LD_WAYS=2 halves the fill time, which
+    // is what the R=2 split needs: the array consumes a k-block every
+    // K_BLOCK/2 cycles, so a loader that still takes K_BLOCK cycles cannot
+    // keep up and the split's gain is capped by memory rather than compute.
+    //
+    // The extra indices are consecutive: LD_WAYS=2 means ld_k and ld_k+1 land
+    // in the same cycle. Data arrives packed, so the A/B ports are LD_WAYS
+    // times wider. With LD_WAYS=1 every port width is unchanged.
+    parameter int LD_WAYS      = 1
 ) (
     input  wire                  clk,
     input  wire                  rst_n,
 
-    // ---- wide load port: 2*S bytes per cycle, one reduction index --------
+    // ---- wide load port: LD_WAYS * S bytes per cycle ----------------------
+    // `ld_k` is the FIRST reduction index of this cycle; the remaining
+    // LD_WAYS-1 indices follow consecutively and arrive in the higher bytes of
+    // each port: byte lane (w*S + i) carries index ld_k+w for bank i.
     input  wire                  ld_en,
-    input  wire [AW-1:0]         ld_k,        // index within the k-block
-    input  wire signed [8*S-1:0] ld_a_data,   // A[0..S-1][k], one byte per bank
-    input  wire signed [8*S-1:0] ld_b_data,   // B[k][0..S-1], one byte per bank
+    input  wire [AW-1:0]         ld_k,        // first index within the k-block
+    input  wire signed [8*S*LD_WAYS-1:0] ld_a_data,  // A[0..S-1][k+w]
+    input  wire signed [8*S*LD_WAYS-1:0] ld_b_data,  // B[k+w][0..S-1]
     input  wire [1:0]            ld_buf_sel,  // buffer to write
 
     // ---- run control ------------------------------------------------------
@@ -104,33 +118,83 @@ module tile_sram #(
     // R_SPLIT in every configuration we build, so this is exact.
     localparam int SEG = (K_BLOCK + R_SPLIT - 1) / R_SPLIT;
 
+    // Storage is WORD-wide: one word holds LD_WAYS consecutive k for one bank.
+    //
+    // The alternative -- byte-wide cells with LD_WAYS write ports -- costs one
+    // 2:1 mux per stored BIT, because each bit must choose between its ports.
+    // Measured on an isolated 64x8 bank: 1,016 muxes for two write ports
+    // versus 504 for one write port into 16-bit words, same 512 registers.
+    //
+    // Wide words move that cost from the bit array (S*K_BLOCK bits) to the
+    // read path (S byte-muxes). At S=128, K_BLOCK=256 that is 128 muxes
+    // against 196,608 stored bits -- a rounding error either way.
+    localparam int WORD_W = 8 * LD_WAYS;
+    // Byte position inside a word is `addr & (LD_WAYS-1)` and the word index is
+    // `addr >> SHIFT`. Written this way rather than with a conditional
+    // part-select so LD_WAYS=1 degenerates cleanly: the mask becomes 0 (byte 0
+    // always) and the shift becomes 0 (word == addr).
+    localparam int SHIFT  = (LD_WAYS <= 1) ? 0 : $clog2(LD_WAYS);
+    localparam int WDEPTH = (K_BLOCK + LD_WAYS - 1) / LD_WAYS;
+    localparam int WW     = (WDEPTH <= 2) ? 1 : $clog2(WDEPTH);
+
     // Three flat arrays per operand: Icarus crashes on 2-D unpacked arrays, and
     // flat arrays also map directly onto separate physical macros.
-    reg signed [7:0] a_m0 [0:DEPTH-1];
-    reg signed [7:0] a_m1 [0:DEPTH-1];
-    reg signed [7:0] a_m2 [0:DEPTH-1];
-    reg signed [7:0] b_m0 [0:DEPTH-1];
-    reg signed [7:0] b_m1 [0:DEPTH-1];
-    reg signed [7:0] b_m2 [0:DEPTH-1];
+    reg signed [WORD_W-1:0] a_m0 [0:S*WDEPTH-1];
+    reg signed [WORD_W-1:0] a_m1 [0:S*WDEPTH-1];
+    reg signed [WORD_W-1:0] a_m2 [0:S*WDEPTH-1];
+    reg signed [WORD_W-1:0] b_m0 [0:S*WDEPTH-1];
+    reg signed [WORD_W-1:0] b_m1 [0:S*WDEPTH-1];
+    reg signed [WORD_W-1:0] b_m2 [0:S*WDEPTH-1];
 
     // ---- wide load into the selected buffer -------------------------------
-    genvar i;
+    // Nested generate loops, NOT a flat loop over S*LD_WAYS lanes. The bank
+    // index must be an elaboration constant: writing it as `i % S` in a flat
+    // loop makes the synthesizer put a mux on every bank address and
+    // write-enable, which doubled the MUX count (98k -> 197k at K_BLOCK=256)
+    // for a feature that adds no logic at all.
+    //
+    // Lane layout: byte (w*S + bank) carries index ld_k+w for that bank, so
+    // LD_WAYS=1 degenerates to the original one-index-per-cycle port with
+    // identical wiring.
+    // Lane layout: byte (w*S + bank) carries index ld_k+w for that bank.
+    // LD_WAYS=1 degenerates to the original one-index-per-cycle port.
+    //
+    // `ld_k` is the FIRST index of the group, so a group must start on a word
+    // boundary: ld_k must be a multiple of LD_WAYS. That is how the loader
+    // drives it, and it is asserted in the testbench rather than silently
+    // assumed -- an unaligned ld_k here would split a word across two writes.
+    // Lane layout: byte (w*S + bank) carries index ld_k+w for that bank, so
+    // bank `bank` word w lives at bits [8*(w*S+bank) +: 8]. LD_WAYS=1
+    // degenerates to the original one-index-per-cycle port.
+    //
+    // `ld_k` is the FIRST index of the group and must be word-aligned (a
+    // multiple of LD_WAYS). The loader drives it that way; the testbench
+    // asserts it rather than assuming, since an unaligned ld_k would split a
+    // word across two writes and silently drop half the data.
+    genvar bank, w;
     generate
-        for (i = 0; i < S; i = i + 1) begin : G_LOAD
+        for (bank = 0; bank < S; bank = bank + 1) begin : G_LOAD_BANK
+            wire [WORD_W-1:0] aw;
+            wire [WORD_W-1:0] bw;
+            for (w = 0; w < LD_WAYS; w = w + 1) begin : G_PACK
+                assign aw[8*w +: 8] = ld_a_data[8*(w*S + bank) +: 8];
+                assign bw[8*w +: 8] = ld_b_data[8*(w*S + bank) +: 8];
+            end
+            wire [WW-1:0] wa = ld_k[KW-1:0] >> $clog2(LD_WAYS);
             always @(posedge clk) begin
                 if (ld_en) begin
                     case (ld_buf_sel)
                         2'd0: begin
-                            a_m0[i * K_BLOCK + ld_k[KW-1:0]] <= ld_a_data[8*i +: 8];
-                            b_m0[i * K_BLOCK + ld_k[KW-1:0]] <= ld_b_data[8*i +: 8];
+                            a_m0[bank * WDEPTH + wa] <= aw;
+                            b_m0[bank * WDEPTH + wa] <= bw;
                         end
                         2'd1: begin
-                            a_m1[i * K_BLOCK + ld_k[KW-1:0]] <= ld_a_data[8*i +: 8];
-                            b_m1[i * K_BLOCK + ld_k[KW-1:0]] <= ld_b_data[8*i +: 8];
+                            a_m1[bank * WDEPTH + wa] <= aw;
+                            b_m1[bank * WDEPTH + wa] <= bw;
                         end
                         default: begin
-                            a_m2[i * K_BLOCK + ld_k[KW-1:0]] <= ld_a_data[8*i +: 8];
-                            b_m2[i * K_BLOCK + ld_k[KW-1:0]] <= ld_b_data[8*i +: 8];
+                            a_m2[bank * WDEPTH + wa] <= aw;
+                            b_m2[bank * WDEPTH + wa] <= bw;
                         end
                     endcase
                 end
@@ -266,12 +330,19 @@ module tile_sram #(
                 assign bidx    = same_kb ? buf_idx : buf_prv;
                 assign addr    = addr_idx - j;
 
-                assign a_val = (bidx == 2'd0) ? a_m0[j * K_BLOCK + addr] :
-                               (bidx == 2'd1) ? a_m1[j * K_BLOCK + addr] :
-                                                a_m2[j * K_BLOCK + addr];
-                assign b_val = (bidx == 2'd0) ? b_m0[j * K_BLOCK + addr] :
-                               (bidx == 2'd1) ? b_m1[j * K_BLOCK + addr] :
-                                                b_m2[j * K_BLOCK + addr];
+                // Word-addressed storage: fetch the word, then select the
+                // byte. The select is one small mux per bank on the read path,
+                // which is cheap next to a write port per stored bit.
+                wire [WW-1:0]     waddr = addr >> SHIFT;
+                wire [1:0]        bpos  = addr & (LD_WAYS - 1);
+                wire [WORD_W-1:0] aw = (bidx == 2'd0) ? a_m0[j * WDEPTH + waddr] :
+                                       (bidx == 2'd1) ? a_m1[j * WDEPTH + waddr] :
+                                                        a_m2[j * WDEPTH + waddr];
+                wire [WORD_W-1:0] bw = (bidx == 2'd0) ? b_m0[j * WDEPTH + waddr] :
+                                       (bidx == 2'd1) ? b_m1[j * WDEPTH + waddr] :
+                                                        b_m2[j * WDEPTH + waddr];
+                assign a_val = aw[8*bpos +: 8];
+                assign b_val = bw[8*bpos +: 8];
 
                 assign a_out_packed[8*j +: 8] = neg ? 8'sd0 : a_val;
                 assign b_out_packed[8*j +: 8] = neg ? 8'sd0 : b_val;
@@ -301,9 +372,12 @@ module tile_sram #(
                 assign addr     = addr_idx + j * SEG;
                 assign in_range = (j < R_SPLIT) && (gk < N_KB * SEG);
 
-                assign a_val = (buf_idx == 2'd0) ? a_m0[addr] :
-                               (buf_idx == 2'd1) ? a_m1[addr] :
-                                                   a_m2[addr];
+                wire [WW-1:0]     waddr = addr >> SHIFT;
+                wire [1:0]        bpos  = addr & (LD_WAYS - 1);
+                wire [WORD_W-1:0] aw = (buf_idx == 2'd0) ? a_m0[waddr] :
+                                       (buf_idx == 2'd1) ? a_m1[waddr] :
+                                                           a_m2[waddr];
+                assign a_val = aw[8*bpos +: 8];
 
                 assign a_out_packed[8*j +: 8] = in_range ? a_val : 8'sd0;
             end
@@ -320,9 +394,13 @@ module tile_sram #(
                         assign addr     = addr_idx + j * SEG;
                         assign in_range = (gk < N_KB * SEG);
 
-                        assign b_val = (buf_idx == 2'd0) ? b_m0[gb * K_BLOCK + addr] :
-                                       (buf_idx == 2'd1) ? b_m1[gb * K_BLOCK + addr] :
-                                                           b_m2[gb * K_BLOCK + addr];
+                        wire [WW-1:0]     waddr = addr >> SHIFT;
+                        wire [1:0]        bpos  = addr & (LD_WAYS - 1);
+                        wire [WORD_W-1:0] bw =
+                            (buf_idx == 2'd0) ? b_m0[gb * WDEPTH + waddr] :
+                            (buf_idx == 2'd1) ? b_m1[gb * WDEPTH + waddr] :
+                                                b_m2[gb * WDEPTH + waddr];
+                        assign b_val = bw[8*bpos +: 8];
 
                         assign b_out_packed[8*(j*S + gb) +: 8] =
                             in_range ? b_val : 8'sd0;

@@ -44,9 +44,10 @@ def main() -> int:
     kb = int(os.environ.get("K_BLOCK", "256"))
     nk = int(os.environ.get("N_KB", "10"))
     rs = int(os.environ.get("R_SPLIT", "2"))
+    lw = int(os.environ.get("LD_WAYS", "1"))
 
     vbin, vshare = find_verilator()
-    build = ROOT / "sim" / f"obj_gemv_s{side}_k{kb}_n{nk}_r{rs}"
+    build = ROOT / "sim" / f"obj_gemv_s{side}_k{kb}_n{nk}_r{rs}_w{lw}"
     build.mkdir(parents=True, exist_ok=True)
 
     env = dict(os.environ)
@@ -63,13 +64,13 @@ def main() -> int:
         str(vbin / "verilator"), "--cc", "--exe", "--build",
         "-Wno-fatal", "-O3", "--top-module", "array_layer",
         f"-GS={side}", f"-GK_BLOCK={kb}", f"-GN_KB={nk}",
-        f"-GR_SPLIT={rs}", "-GW_ACC=32",
+        f"-GR_SPLIT={rs}", f"-GLD_WAYS={lw}", "-GW_ACC=32",
         "-CFLAGS",
         f"-DP_S={side} -DP_K_BLOCK={kb} -DP_N_KB={nk} "
-        f"-DP_R_SPLIT={rs} -O2",
+        f"-DP_R_SPLIT={rs} -DP_LD_WAYS={lw} -O2",
         "-Mdir", str(build), "-o", "tb_gemv", "--timing", *sources,
     ]
-    print(f"[verilate] S={side} K_BLOCK={kb} N_KB={nk} R_SPLIT={rs}")
+    print(f"[verilate] S={side} K_BLOCK={kb} N_KB={nk} R_SPLIT={rs} LD_WAYS={lw}")
     r = subprocess.run(cmd, env=env, cwd=build)
     if r.returncode != 0:
         return r.returncode

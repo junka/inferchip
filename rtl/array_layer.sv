@@ -41,15 +41,19 @@ module array_layer #(
     // idle. Splitting K uses them, and the output tile becomes 1 x S instead of
     // S x S. With R_SPLIT=1 this block is byte-identical to before: the drain
     // interface below keeps its full S-row shape.
-    parameter int R_SPLIT      = 1
+    parameter int R_SPLIT      = 1,
+    // Reduction indices per load cycle, passed to tile_sram. LD_WAYS=1 keeps
+    // every port width unchanged; LD_WAYS=2 halves the fill time, which is
+    // what lets the R=2 split run at compute speed instead of load speed.
+    parameter int LD_WAYS      = 1
 ) (
     input  wire                        clk,
     input  wire                        rst_n,
 
     input  wire                        ld_en,
     input  wire [AW-1:0]               ld_k,
-    input  wire signed [8*S-1:0]       ld_a_data,
-    input  wire signed [8*S-1:0]       ld_b_data,
+    input  wire signed [8*S*LD_WAYS-1:0] ld_a_data,
+    input  wire signed [8*S*LD_WAYS-1:0] ld_b_data,
     input  wire [1:0]                  ld_buf_sel,
 
     input  wire                        start,
@@ -81,7 +85,7 @@ module array_layer #(
 
     tile_sram #(.S(S), .K_BLOCK(K_BLOCK), .N_KB(N_KB), .N_BUF(3), .AW(AW),
                 .DEMAND_BYTES(DEMAND_BYTES), .PORT_BYTES(PORT_BYTES),
-                .R_SPLIT(R_SPLIT)) u_feed (
+                .R_SPLIT(R_SPLIT), .LD_WAYS(LD_WAYS)) u_feed (
         .clk         (clk),
         .rst_n       (rst_n),
         .ld_en       (ld_en),

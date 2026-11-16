@@ -58,6 +58,8 @@ def main() -> int:
         params["R"] = int(os.environ.get("R_SPLIT", "2"))
     if top == "tile_sram":
         params["R_SPLIT"] = int(os.environ.get("R_SPLIT", "1"))
+    if top in ("tile_sram", "array_layer"):
+        params["LD_WAYS"] = int(os.environ.get("LD_WAYS", "1"))
     runner.build(
         sources=sources,
         hdl_toplevel=top,
@@ -72,6 +74,7 @@ def main() -> int:
                             {"array_tile": "test_array_tile",
                              "array_layer": "test_array_layer",
                              "tile_sram": "test_sram_port",
+                             "array_layer": "test_array_layer",
                              "gemv_reduce": "test_gemv_reduce"}.get(
                                  top, "test_sys_array"))
     # cocotb only turns failures into a non-zero exit under pytest; here the
@@ -88,6 +91,7 @@ def main() -> int:
                    "N_KB": os.environ.get("N_KB", "3"),
                    "DEMAND_BYTES": os.environ.get("DEMAND_BYTES", "0"),
                    "PORT_BYTES": os.environ.get("PORT_BYTES", "64"),
+                   "LD_WAYS": os.environ.get("LD_WAYS", "1"),
                    "PYTHONPATH": f"{USER_SITE}:{ROOT / 'sim'}:{ROOT}"},
     )
     try:

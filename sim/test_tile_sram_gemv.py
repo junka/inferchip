@@ -20,6 +20,7 @@ S = int(os.environ.get("ARRAY_S", "4"))
 K_BLOCK = int(os.environ.get("K_BLOCK", "16"))
 N_KB = int(os.environ.get("N_KB", "1"))
 R_SPLIT = int(os.environ.get("R_SPLIT", "2"))
+LD_WAYS = int(os.environ.get("LD_WAYS", "1"))
 N_BUF = 3
 
 
@@ -45,15 +46,29 @@ async def reset_dut(dut):
 
 
 async def load_kblock(dut, kb, a_fill, b_fill):
-    """Write one k-block; a_fill/b_fill give the byte at (row, k)."""
+    """Write one k-block, LD_WAYS consecutive indices per cycle.
+
+    Lane (w*S + i) carries index ld_k+w for bank i, matching tile_sram's
+    layout. LD_WAYS=1 reproduces the original one-index-per-cycle bench.
+    """
     sel = kb % N_BUF
-    for k in range(K_BLOCK):
+    k = 0
+    while k < K_BLOCK:
+        a_bytes = []
+        b_bytes = []
+        for w in range(LD_WAYS):
+            idx = kb * K_BLOCK + k + w
+            for i in range(S):
+                a_bytes.append(a_fill(i, idx) if k + w < K_BLOCK else 0)
+            for i in range(S):
+                b_bytes.append(b_fill(i, idx) if k + w < K_BLOCK else 0)
         dut.ld_en.value = 1
         dut.ld_buf_sel.value = sel
         dut.ld_k.value = k
-        dut.ld_a_data.value = pack8([a_fill(i, kb * K_BLOCK + k) for i in range(S)])
-        dut.ld_b_data.value = pack8([b_fill(i, kb * K_BLOCK + k) for i in range(S)])
+        dut.ld_a_data.value = pack8(a_bytes)
+        dut.ld_b_data.value = pack8(b_bytes)
         await RisingEdge(dut.clk)
+        k += LD_WAYS
     dut.ld_en.value = 0
 
 
