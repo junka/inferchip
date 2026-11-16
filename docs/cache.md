@@ -93,7 +93,40 @@ one DRAM generation away from being wrong.
 > optimistic figure is how memory systems get designed into a corner, so the
 > tool defaults to the loaded number and prints the sensitivity.
 
-## 4. What the model does not have
+## 4. The request shape caps reuse, whatever the capacity
+
+The chain asks for A and B as **one fused pair**: a cycle presents
+`(mem_base_a, mem_base_b, k)` and one response carries both operands. A fused
+request is served from on-die storage only if **both** are already resident, so
+its hit rate is bounded by the **product** of the individual rates — not their
+average, and not the better one.
+
+Measured with an exact LRU simulation (`operand_reuse`):
+
+| shape | capacity | fused | A | B | A×B | split streams |
+|---|---|---|---|---|---|---|
+| decode b1 (M=1) | 16 | 0.0% | 50.0% | 0.0% | 0.0% | 25.0% |
+| prefill 1k | 16 | 0.0% | 0.0% | 87.5% | 0.0% | 43.8% |
+| prefill 4k | 16 | 0.0% | 0.0% | 96.9% | 0.0% | 48.4% |
+| prefill 1k | 4096 | **43.8%** | 50.0% | 87.5% | 43.8% | 68.8% |
+| prefill 4k | 4096 | **48.4%** | 50.0% | 96.9% | 48.4% | 73.4% |
+
+Two things this shows that are easy to get wrong:
+
+- **Above the working set, `fused` equals `A×B` exactly.** Capacity cannot fix
+  a product, so no amount of L2 lifts it.
+- **Below the working set it is 0%, not "somewhere in between"** — the product
+  then needs room for *both* live sets simultaneously.
+
+Splitting the operands into independent streams is worth roughly a third more
+served requests at prefill, and it is a **loader/interface change, not a bigger
+SRAM**. That reorders the L2 work: the interface comes before the banks.
+
+`decode b1` has almost nothing to recover under either scheme, which is
+consistent with `docs/tile-seq.md`: at batch 1 there is one m-tile, so there is
+nothing to reuse.
+
+## 5. What the model does not have
 
 `grep -E 'sram_latency|l2_latency|mem_latency' model/` → **no matches.**
 
@@ -105,16 +138,18 @@ a simulated prefetch pipeline.
 
 Also missing:
 
-- **L2 has no RTL.** `tile_sram` simulates; L2 is arithmetic. Before this
-  design has a memory *system* rather than a memory *budget*, L2 needs a
-  bank/buffer structure, a prefetch engine, and an arbitration policy between
-  20–28 arrays competing for its read ports.
+- **L2 has no RTL.** `tile_sram`, `l2_loader` and `tile_seq` all simulate, but
+  the memory they address is an abstract delayed model — `mem_base_a` and
+  `mem_base_b` point into nothing. Before this design has a memory *system*
+  rather than a memory *budget*, L2 needs a bank/buffer structure, a prefetch
+  engine, and an arbitration policy between 20–28 arrays competing for its read
+  ports. **Section 4 says which comes first, and it is not the banks.**
 - **No conflict model.** `sram_port` charges a fixed bytes/cycle; real banking
   has conflicts and refresh.
 - **No prefetch-depth parameter.** `buffer_stages` now models *whether* load
   overlaps compute (see below), not how far ahead the scheduler runs.
 
-## 5. A bug this question exposed
+## 6. A bug this question exposed
 
 Asking about the cache hierarchy surfaced a real error in `cycles.py`'s
 overlap model. It used to compute
@@ -144,7 +179,7 @@ so `total >= max(compute, dram)` always holds, and total is monotonic in buffer
 depth. Four tests in `tests/test_cycles.py` now pin this — none existed before,
 which is why the bug survived.
 
-## 6. What this changes
+## 7. What this changes
 
 Nothing about area or cost. What changes is where the risk sits:
 

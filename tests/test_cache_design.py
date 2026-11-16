@@ -13,7 +13,7 @@ import pytest
 
 from model.cache_design import (
     DEFAULT_DRAM_NS, DEFAULT_L2_NS, bandwidth_delay_product, latency_budget,
-    level_roles, per_chunk_timing,
+    level_roles, operand_reuse, per_chunk_timing,
 )
 
 
@@ -90,3 +90,53 @@ def test_default_latencies_are_not_optimistic():
     """Using the unloaded DRAM figure is how memory systems get designed wrong."""
     assert DEFAULT_DRAM_NS >= 80, "default DRAM latency looks unloaded"
     assert DEFAULT_L2_NS <= 30, "on-die L2 hop should be tens of ns at most"
+
+
+# ---------------------------------------------------------------------------
+# Request shape: fused versus split
+# ---------------------------------------------------------------------------
+
+def test_fused_request_is_bounded_by_the_product_of_individual_rates():
+    """A fused A+B request cannot beat P(A hit) * P(B hit).
+
+    This is the finding that decides what L2 work comes first: no amount of
+    storage lifts a product, so the interface has to change before a bigger
+    scratchpad pays for itself.
+    """
+    rows = [r for r in operand_reuse() if r.capacity >= 4096 and r.n_m_tiles > 1]
+    assert rows, "need at least one shape with reuse and adequate capacity"
+    for r in rows:
+        assert r.fused_hit_rate == pytest.approx(r.product_bound, abs=1e-9), (
+            f"{r.shape}: fused {r.fused_hit_rate:.3f} != "
+            f"A*B {r.product_bound:.3f}")
+
+
+def test_splitting_the_streams_beats_the_fused_request():
+    """Independent operand streams serve strictly more requests."""
+    for r in operand_reuse():
+        assert r.split_saved >= r.fused_hit_rate, (
+            f"{r.shape}: split {r.split_saved:.3f} should not lose to fused "
+            f"{r.fused_hit_rate:.3f}")
+
+
+def test_below_the_working_set_the_fused_rate_collapses_to_zero():
+    """Not 'somewhere in between' -- the product needs both live sets at once."""
+    small = [r for r in operand_reuse() if r.capacity == 16]
+    assert small, "expected the undersized-capacity rows"
+    for r in small:
+        assert r.fused_hit_rate == 0.0, (
+            f"{r.shape} at capacity {r.capacity}: fused rate "
+            f"{r.fused_hit_rate} should be zero")
+
+
+def test_batch_one_has_nothing_to_cache():
+    """Decode at batch 1 is one m-tile, so operand reuse is near zero.
+
+    Consistent with docs/tile-seq.md: the walk order only matters once
+    m_tiles > 1.
+    """
+    b1 = [r for r in operand_reuse() if r.n_m_tiles == 1]
+    assert b1
+    for r in b1:
+        assert r.split_b_hit_rate == 0.0
+        assert r.split_saved <= 0.25 + 1e-9
