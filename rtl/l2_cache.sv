@@ -95,7 +95,7 @@ module l2_cache #(
     // loader would then receive the NEXT group's data in place of this one,
     // and a memory that returns plausible-but-wrong operands is the exact
     // failure this whole chain is built to make impossible.
-    output reg                           resp_valid,
+    output wire                          resp_valid,
     input  wire                          resp_ready,
     output wire signed [8*S*LD_WAYS-1:0]     resp_a,
     output wire signed [8*S*LD_WAYS*N-1:0]   resp_b,
@@ -144,10 +144,6 @@ module l2_cache #(
     wire [AW-1:0] head_k  = q_k[q_head];
     wire [BW-1:0] head_ba = q_ba[q_head];
     wire [BW-1:0] head_bb = q_bb[q_head];
-    // Head is consumed when its response is finally taken.
-    wire          head_pop = (st_q == ST_RESP) && resp_valid &&
-                             (resp_ready || FAULT_DROP_RESPONSE);
-
     // Accept into the tail whenever there is room.
     wire q_push = req && !q_full;
 
@@ -217,153 +213,234 @@ module l2_cache #(
         end
     end
 
-    // ---- state ----------------------------------------------------------
-    // IDLE    waiting for a request
-    // FETCH   miss: backing store has been asked, waiting for the word
-    // RESP    data ready, driving resp_valid until the loader takes it
-    localparam [1:0] ST_IDLE = 2'd0, ST_FETCH = 2'd1, ST_RESP = 2'd2;
+    // ---- pipelined response path ----------------------------------------
+    // The blocking version (IDLE -> FETCH -> RESP -> IDLE) occupied the cache
+    // for 3 cycles per miss and 2 per hit, against an abstract model that
+    // accepts a group every cycle. Measured on a whole layer: 545 cycles
+    // without the cache, 1313 with it, and l2_stall_cycles ZERO -- the cost
+    // was pure serialisation, not memory latency. At the design point that
+    // would be 3x too slow.
+    //
+    // So requests are no longer served one at a time. Three things now run
+    // concurrently:
+    //   SEARCH  pop the request queue, compare tags, allocate a pending slot
+    //   FILL    accept backing-store data into the line AND into its slot
+    //   EMIT    drive the head pending slot out, holding until taken
+    //
+    // Responses stay IN ORDER because they leave from the head of the pending
+    // ring. That is a requirement, not a nicety: the loader writes each
+    // response to the k position it asked for, so a reordered response lands
+    // in the wrong place.
+    //
+    // The pending ring is QDEPTH deep and the miss FIFO matches it, so a
+    // request cannot be accepted without somewhere to put its response.
 
-    reg [1:0]  st_q;
-    reg [IW-1:0] fill_idx;      // line being filled by the outstanding miss
-    reg [TW-1:0] fill_tag;
-    reg          resp_is_fill;  // response carries fresh data, not a hit
+    reg [QW-1:0]  p_head, p_tail;
+    reg [QW:0]    p_count;
+    reg           pend_valid [0:QDEPTH-1];
+    reg           pend_done  [0:QDEPTH-1];
+    reg signed [LW-1:0]    pend_a [0:QDEPTH-1];
+    reg signed [BWIDE-1:0] pend_b [0:QDEPTH-1];
 
-    // Space for one more request. The loader may present a request every cycle,
-    // so this is what stops the burst from being dropped.
+    // Outstanding misses, in issue order. The backing store is assumed to
+    // return in order -- true of the models here and of a simple SRAM-backed
+    // memory, and stated rather than hidden. An out-of-order memory would need
+    // a tag on the response instead.
+    reg [QW-1:0]  m_head, m_tail;
+    reg [QW:0]    m_count;
+    reg [QW-1:0]  m_slot [0:QDEPTH-1];
+    reg [IW-1:0]  m_line [0:QDEPTH-1];
+    reg [TW-1:0]  m_tag  [0:QDEPTH-1];
+
+    // Lines already being filled. Without this, two misses in flight can pick
+    // the same victim and overwrite each other -- and the second failure would
+    // look like a tag bug.
+    reg [LINES-1:0] fill_pend;
+
+    wire p_full = (p_count == QDEPTH[QW:0]);
+    wire p_empty = (p_count == 0);
+    wire m_empty = (m_count == 0);
+
+    wire out_valid = !p_empty && pend_valid[p_head] && pend_done[p_head];
+    wire out_take  = out_valid && (resp_ready || FAULT_DROP_RESPONSE);
+
+    assign resp_valid = out_valid;
+    assign resp_a     = pend_a[p_head];
+    assign resp_b     = pend_b[p_head];
+
+    // Accept a request whenever the queue has room. Note this no longer
+    // depends on the search being idle -- that is the whole change.
     assign req_ready = FAULT_DROP_REQ ? 1'b1 : !q_full;
-    assign bk_ready  = (st_q == ST_FETCH);
 
-    // The response register holds one fused group either way, so hit and miss
-    // share the output path.
-    reg signed [LW-1:0]    resp_a_q;
-    reg signed [BWIDE-1:0] resp_b_q;
-    assign resp_a = resp_a_q;
-    assign resp_b = resp_b_q;
+    // Accept backing data whenever a miss is outstanding. This is what makes
+    // the path streaming: a fetch in flight no longer blocks the search.
+    assign bk_ready = !m_empty;
+
+    // ---- victim selection, excluding lines being filled ------------------
+    reg [IW-1:0] victim_p;
+    reg [AGEW-1:0] oldest_p;
+    reg          found_inv_p;
+    always @* begin
+        victim_p    = {IW{1'b0}};
+        oldest_p    = {AGEW{1'b0}};
+        found_inv_p = 1'b0;
+        for (i = LINES - 1; i >= 0; i = i - 1)
+            if (!valid[i] && !fill_pend[i]) begin
+                victim_p    = i[IW-1:0];
+                found_inv_p = 1'b1;
+            end
+        if (!found_inv_p) begin
+            oldest_p = {AGEW{1'b0}};
+            victim_p = {IW{1'b0}};
+            for (i = LINES - 1; i >= 0; i = i - 1)
+                if (!fill_pend[i] && age[i] >= oldest_p) begin
+                    oldest_p = age[i];
+                    victim_p = i[IW-1:0];
+                end
+        end
+    end
+
+    // ---- search: one request per cycle -----------------------------------
+    // A hit resolves immediately; a miss allocates a slot and issues a fetch.
+    // Either way the request leaves the queue this cycle, which is the whole
+    // point -- occupancy is one cycle, not three.
+    wire search = !q_empty && !p_full;
+    wire do_hit = search && hit;
+
+    // A miss also needs a free victim and room in the miss FIFO.
+    wire miss_ok = !found_inv_p && (m_count == QDEPTH[QW:0]);
+    wire do_miss = search && !hit && !miss_ok;
+
+    // ---- emit: pop the pending ring --------------------------------------
+    // Also fires on a dropped response, so the fault-injection mode still
+    // advances rather than wedging.
+    wire p_pop = out_take;
 
     always @(posedge clk) begin
         if (!rst_n) begin
-            st_q         <= ST_IDLE;
-            resp_valid   <= 1'b0;
-            bk_req       <= 1'b0;
-            bk_k         <= {AW{1'b0}};
-            bk_base_a    <= {BW{1'b0}};
-            bk_base_b    <= {BW{1'b0}};
-            fill_idx     <= {IW{1'b0}};
-            fill_tag     <= {TW{1'b0}};
-            resp_is_fill <= 1'b0;
-            resp_a_q     <= {LW{1'b0}};
-            resp_b_q     <= {BWIDE{1'b0}};
+            bk_req    <= 1'b0;
+            bk_k      <= {AW{1'b0}};
+            bk_base_a <= {BW{1'b0}};
+            bk_base_b <= {BW{1'b0}};
             hits         <= 32'd0;
             misses       <= 32'd0;
             stall_cycles <= 32'd0;
-            q_head       <= {QW{1'b0}};
-            q_tail       <= {QW{1'b0}};
-            q_count      <= {(QW+1){1'b0}};
+            q_head    <= {QW{1'b0}};
+            q_tail    <= {QW{1'b0}};
+            q_count   <= {(QW+1){1'b0}};
+            p_head    <= {QW{1'b0}};
+            p_tail    <= {QW{1'b0}};
+            p_count   <= {(QW+1){1'b0}};
+            m_head    <= {QW{1'b0}};
+            m_tail    <= {QW{1'b0}};
+            m_count   <= {(QW+1){1'b0}};
+            fill_pend <= {LINES{1'b0}};
             for (i = 0; i < LINES; i = i + 1) begin
                 valid[i] <= 1'b0;
                 age[i]   <= {AGEW{1'b0}};
                 tag[i]   <= {TW{1'b0}};
             end
+            for (i = 0; i < QDEPTH; i = i + 1) begin
+                pend_valid[i] <= 1'b0;
+                pend_done[i]  <= 1'b0;
+            end
         end else begin
             bk_req <= 1'b0;
 
-            case (st_q)
-                ST_IDLE: begin
-                    resp_valid <= 1'b0;
-                    // Serve the oldest queued request, not whatever is on the
-                    // input this cycle. Order is preserved because only the
-                    // head is ever searched.
-                    if (!q_empty) begin
-                        if (hit) begin
-                            // ---- hit: the group is already on die ----------
-                            hits       <= hits + 32'd1;
-                            resp_a_q   <= dat_a[hit_idx];
-                            resp_b_q   <= dat_b[hit_idx];
-                            resp_valid <= 1'b1;
-                            resp_is_fill <= 1'b0;
-                            st_q       <= ST_RESP;
-                        end else begin
-                            // ---- miss: ask the backing store ---------------
-                            misses     <= misses + 32'd1;
-                            bk_req     <= 1'b1;
-                            bk_k       <= head_k;
-                            bk_base_a  <= head_ba;
-                            bk_base_b  <= head_bb;
-                            fill_tag   <= req_tag;
-                            fill_idx   <= victim;
-                            st_q       <= ST_FETCH;
-                        end
-                    end
-                end
+            // ---- 1. emit --------------------------------------------------
+            if (p_pop) begin
+                pend_valid[p_head] <= 1'b0;
+                pend_done[p_head]  <= 1'b0;
+                p_head <= (p_head == QDEPTH[QW-1:0] - 1'b1) ? {QW{1'b0}}
+                                                            : p_head + 1'b1;
+            end
 
-                ST_FETCH: begin
-                    // `bk_valid` is HELD by the memory until `bk_ready`, so a
-                    // cycle where it is not ready is a real stall and is
-                    // counted. Assuming the store always answers promptly is
-                    // how a memory model becomes fiction.
-                    if (bk_valid && bk_ready) begin
-                        // Install on the way through, so the next request for
-                        // this group hits. Ages are re-based below.
-                        valid[fill_idx] <= 1'b1;
-                        tag[fill_idx]   <= fill_tag;
-                        age[fill_idx]   <= {AGEW{1'b0}};
-                        dat_a[fill_idx] <= bk_a;
-                        dat_b[fill_idx] <= bk_b;
-                        resp_a_q     <= bk_a;
-                        resp_b_q     <= bk_b;
-                        resp_valid   <= 1'b1;
-                        resp_is_fill <= 1'b1;
-                        st_q         <= ST_RESP;
-                    end else if (bk_valid) begin
-                        stall_cycles <= stall_cycles + 32'd1;
-                    end
-                end
+            // ---- 2. fill from the backing store ---------------------------
+            if (bk_valid && bk_ready) begin
+                // Install the line so a later request for it hits...
+                valid[m_line[m_head]] <= 1'b1;
+                tag[m_line[m_head]]   <= m_tag[m_head];
+                age[m_line[m_head]]   <= {AGEW{1'b0}};
+                dat_a[m_line[m_head]] <= bk_a;
+                dat_b[m_line[m_head]] <= bk_b;
+                // ...and complete the pending slot that was waiting for it.
+                pend_a[m_slot[m_head]]    <= bk_a;
+                pend_b[m_slot[m_head]]    <= bk_b;
+                pend_done[m_slot[m_head]] <= 1'b1;
+                fill_pend[m_line[m_head]] <= 1'b0;
+                m_head  <= (m_head == QDEPTH[QW-1:0] - 1'b1) ? {QW{1'b0}}
+                                                             : m_head + 1'b1;
+            end
 
-                default: begin   // ST_RESP
-                    // Hold until the consumer takes it. This is the same
-                    // valid/ready contract the abstract memory had, and
-                    // `l2_loader` already produces a matching `mem_ready`.
-                    if (resp_valid && (resp_ready || FAULT_DROP_RESPONSE)) begin
-                        resp_valid <= 1'b0;
-                        st_q       <= ST_IDLE;
-                    end
-                end
-            endcase
+            // ---- 3. search ------------------------------------------------
+            if (do_hit) begin
+                hits <= hits + 32'd1;
+                pend_valid[p_tail] <= 1'b1;
+                pend_done[p_tail]  <= 1'b1;
+                pend_a[p_tail]     <= dat_a[hit_idx];
+                pend_b[p_tail]     <= dat_b[hit_idx];
+                p_tail <= (p_tail == QDEPTH[QW-1:0] - 1'b1) ? {QW{1'b0}}
+                                                            : p_tail + 1'b1;
+            end else if (do_miss) begin
+                misses <= misses + 32'd1;
+                pend_valid[p_tail] <= 1'b1;
+                pend_done[p_tail]  <= 1'b0;    // waits for the fill
+                p_tail <= (p_tail == QDEPTH[QW-1:0] - 1'b1) ? {QW{1'b0}}
+                                                            : p_tail + 1'b1;
+                // Reserve the victim and record what is in flight.
+                fill_pend[victim_p] <= 1'b1;
+                m_slot[m_tail]      <= p_tail;
+                m_line[m_tail]      <= victim_p;
+                m_tag[m_tail]       <= req_tag;
+                m_tail <= (m_tail == QDEPTH[QW-1:0] - 1'b1) ? {QW{1'b0}}
+                                                            : m_tail + 1'b1;
+                bk_req    <= 1'b1;
+                bk_k      <= head_k;
+                bk_base_a <= head_ba;
+                bk_base_b <= head_bb;
+            end
 
-            // ---- queue pointers -------------------------------------------
-            // Push and pop are independent, so both are applied from their own
-            // condition rather than in an else-chain. Doing it in a chain is
-            // how a simultaneous push and pop loses one of them, and the
-            // failure looks like "the queue slowly fills" for no visible
-            // reason.
+            // ---- 4. request queue pointers --------------------------------
+            // Push and pop are independent conditions rather than an else
+            // chain: chaining them loses one of a simultaneous push and pop,
+            // and the symptom is "the queue slowly fills" with no cause.
             if (q_push) begin
                 q_k[q_tail]  <= req_k;
                 q_ba[q_tail] <= req_base_a;
                 q_bb[q_tail] <= req_base_b;
-                q_tail       <= (q_tail == QDEPTH[QW-1:0] - 1'b1) ? {QW{1'b0}}
-                                                               : q_tail + 1'b1;
+                q_tail <= (q_tail == QDEPTH[QW-1:0] - 1'b1) ? {QW{1'b0}}
+                                                            : q_tail + 1'b1;
             end
-            if (head_pop)
+            if (search)
                 q_head <= (q_head == QDEPTH[QW-1:0] - 1'b1) ? {QW{1'b0}}
                                                             : q_head + 1'b1;
 
-            // Net occupancy: +1 on push, -1 on pop, both or neither.
             q_count <= q_count + (q_push ? 1'b1 : 1'b0)
-                               - (head_pop ? 1'b1 : 1'b0);
+                               - (search ? 1'b1 : 1'b0);
+            p_count <= p_count + ((do_hit || do_miss) ? 1'b1 : 1'b0)
+                               - (p_pop ? 1'b1 : 0);
+            m_count <= m_count + (do_miss ? 1'b1 : 1'b0)
+                               - ((bk_valid && bk_ready) ? 1'b1 : 1'b0);
 
-            // ---- age maintenance ------------------------------------------
-            // On a hit or an install, the used line becomes youngest and
-            // everything else ages by one. Saturating, so a long-idle line
-            // does not wrap back into looking young.
-            if ((st_q == ST_IDLE && req && hit) ||
-                (st_q == ST_FETCH && bk_valid && bk_ready)) begin
-                // Saturate at the TOP of the chosen width, not at 15: a
-                // narrower age that saturates early is the same defect in a
-                // smaller box.
+            // ---- 5. age ---------------------------------------------------
+            // The line just used becomes youngest; everything else ages. On a
+            // hit the used line is hit_idx; on a fill it is the installed line.
+            if (do_hit) begin
                 for (i = 0; i < LINES; i = i + 1)
-                    if (age[i] != {AGEW{1'b1}})
+                    if (i[IW-1:0] != hit_idx && age[i] != {AGEW{1'b1}})
+                        age[i] <= age[i] + 1'b1;
+                age[hit_idx] <= {AGEW{1'b0}};
+            end else if (bk_valid && bk_ready) begin
+                for (i = 0; i < LINES; i = i + 1)
+                    if (i[IW-1:0] != m_line[m_head] && age[i] != {AGEW{1'b1}})
                         age[i] <= age[i] + 1'b1;
             end
+
+            // A miss that cannot proceed is a real stall and is counted. With
+            // a pipelined path this should stay near zero; a large number says
+            // the pending ring is too shallow, not that memory is slow.
+            if (search && !hit && miss_ok)
+                stall_cycles <= stall_cycles + 32'd1;
         end
     end
 

@@ -82,6 +82,7 @@ def main() -> int:
         params["ORDER"] = int(os.environ.get("ORDER", "0"))
         params["CACHED"] = int(os.environ.get("CACHED", "0"))
         params["LINES"] = int(os.environ.get("CACHE_LINES", "8"))
+        params["QDEPTH"] = int(os.environ.get("QDEPTH", "4"))
         params["FAULT_FREEZE_B"] = int(os.environ.get("FAULT_FREEZE_B", "0"))
     if top == "l2_chain_cached":
         params["K_BLOCK"] = kblock

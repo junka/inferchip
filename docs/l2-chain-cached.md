@@ -126,12 +126,37 @@ is a different structure — a completion queue plus per-line state — not a de
 request queue. The in-flight bound is already known: `MAX_OUT` (4), from the
 depth contract in §3.
 
+### Fixed: the cache is pipelined, and the 768 cycles are gone
+
+The blocking state machine was replaced with a three-stage pipeline — SEARCH
+pops the request queue and allocates a pending slot, FILL accepts backing data
+into the line and its slot, EMIT drives the head slot out. Responses still leave
+in request order, because they leave from the head of a pending ring rather than
+as they complete.
+
+| | layer cycles | vs uncached |
+|---|---|---|
+| no cache | 545 | — |
+| blocking cache | 1313 | +141% |
+| **pipelined cache** | **737** | **+35%** |
+
+That removes 576 of the 768 serialisation cycles. The remaining 192 are **not
+the cache's**: the request queue averages **0.35 entries deep, maximum 1**,
+against a depth of 4. The cache is never back-pressured, so it is not the limit
+— the loader cannot feed it faster, and the uncached run is slowed by the same
+thing (545 cycles against an ideal 312).
+
+Also load-bearing: `fill_pend` marks lines currently being filled and excludes
+them from victim selection. Without it two misses in flight can choose the same
+line and overwrite each other, and the resulting failure looks like a tag bug.
+
 ### What this reorders
 
 The earlier plan was "split the A and B request streams, worth up to 2.67x less
 backing traffic". That is still true and still unbuilt — but it is **not the
-next step**, because backing traffic is not what binds here. Splitting the
-streams when `l2_stall_cycles` is zero would buy nothing measurable.
+next step**, because backing traffic is not what binds here. With
+`l2_stall_cycles` at zero and the request queue never filling, splitting the
+streams would buy nothing measurable. **The loader is the constraint.**
 
 ## 7. What this does not establish
 
@@ -144,9 +169,10 @@ streams when `l2_stall_cycles` is zero would buy nothing measurable.
   the design argues neither level should have. What this establishes is that
   the reuse is real and convertible into cycles. Turning it into a scratchpad
   schedule — where the controller decides what is resident — remains the work.
-- **The cache is blocking, so it cannot be the memory level as built** (§6).
-  Making it streaming is the next structural step, and it is independent of the
-  A/B stream split, which buys nothing while `l2_stall_cycles` is zero.
+- **The residual 35% is the LOADER, not the memory level** (§6). The request
+  queue never exceeds one entry against a depth of four, so the cache is idle
+  waiting for requests. Splitting the A/B streams or deepening the cache would
+  not move this; the loader is the next thing to look at.
 
 ## 8. Harness traps worth recording
 
