@@ -102,3 +102,51 @@ in a row, each in a different way:
 The number is load-bearing for the entire R=2 decision, which is presumably why
 it kept getting attention. Recording the errors is cheaper than re-deriving it
 a fourth time.
+
+## 7. The wide load port is built (2026-11-12)
+
+`tile_sram` now takes `LD_WAYS` consecutive reduction indices per load cycle.
+`array_layer` passes it through; `LD_WAYS=1` is the default and is
+byte-identical to the previous port.
+
+### Measured: fill halves, area does not move
+
+| | fill cycles (K=96) | cells at K_BLOCK=256 | muxes | flip-flops |
+|---|---|---|---|---|
+| LD_WAYS=1 | 96 | 279,169 | 98,198 | 98,304 |
+| **LD_WAYS=2** | **48** | **278,646** | **98,197** | **98,304** |
+
+Results stay bit-exact at LD_WAYS = 1, 2 and 4, and the GEMV path
+(`LD_WAYS=2` + `R_SPLIT=2`) passes all five of its checks.
+
+### The first attempt cost 36%, and the second costs nothing
+
+**Attempt 1 — byte-wide cells, `LD_WAYS` write ports.** Each stored *bit* then
+has to choose between ports, which is one 2:1 mux per bit:
+
+| | cells | muxes |
+|---|---|---|
+| LD_WAYS=1 | 279,166 | 98,198 |
+| LD_WAYS=2 | 379,343 | 196,502 |
+
+**+36%.** I then predicted it would amortise as the array grows, since the load
+mux is O(S·LD_WAYS) and the buffer is O(S·K_BLOCK). **That prediction was
+wrong** — the ratio is flat at 35% from S=8 to S=16, because the mux is per
+stored bit in both cases.
+
+**Attempt 2 — word-wide cells, one write port.** A word holds `LD_WAYS` bytes;
+the byte is selected on the *read* path. On an isolated 64×8 bank that is 504
+muxes against 1,016, with identical registers. In the full feeder the cost
+vanishes entirely.
+
+The general lesson: **a second write port costs a mux per bit; a wider word
+costs a mux per output.** The bit array is `S·K_BLOCK` to 196,608 bits; the
+read path is `S` to 128. That ratio is why one design is free and the other is
+not.
+
+### What it changes
+
+The load ceiling goes from 1,090 to 2,181 tok/s at LD_WAYS=2 — above the
+array's R=2 limit of 1,882, so decode becomes compute-bound. That is step 1 of
+`docs/next-step.md`; step 2 is the A-multicast, which takes the DRAM ceiling
+from 1,063 to 1,630.
