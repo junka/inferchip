@@ -30,13 +30,59 @@ there is no address on which tile 0's A and tile 1's B agree.
 Both are now latched on `start`, so a sequencer can change them between
 reductions without racing the loader.
 
-## 2. Tile order is a memory decision
+## 2. Tile order, and why the original choice was wrong
 
-Row-major: `mt` outer, `nt` inner. Consecutive tiles then reuse the **same A
-rows**, so A can stay resident in L2 across a whole row of tiles. At decode A is
-the operand that gets re-read for every `n_tile`, so this is the cheaper order.
-The order does not affect correctness, which is why it is asserted directly
-rather than inferred from values.
+The order is a bandwidth decision, not a correctness one: either walk produces
+identical results, and an earlier version asserted row-major (`nt` inner)
+because "consecutive tiles reuse the same A rows".
+
+**That reasoning held only at decode, where it does not matter.** Measured
+against the design point (S=128, K=5120, N=4096, 28 arrays):
+
+| shape | M_TILES | N_TILES | A slice/tile | B slice/tile | n inner | m inner |
+|---|---|---|---|---|---|---|
+| decode b1 | 1 | 2 | 10 KiB | 10 MiB | 10.0 MiB | 10.0 MiB |
+| decode b4 | 1 | 2 | 41 KiB | 10 MiB | 10.0 MiB | 10.1 MiB |
+| prefill 1k | 8 | 2 | 1.25 MiB | 10 MiB | 81.2 MiB | 12.5 MiB |
+| prefill 4k | 32 | 2 | 1.25 MiB | 10 MiB | 321.2 MiB | 12.5 MiB |
+
+At decode A is 10 KiB, so its 2× redundancy is 0.1% of traffic and the choice
+is free. At prefill 4k A is 40 MiB and B 20 MiB, and `nt`-inner re-reads B once
+per m-tile — 32 times.
+
+The rule is: **the inner loop should be the dimension whose per-tile slice is
+smaller**, because the inner slice is what gets re-read for every outer step.
+
+```
+n inner:  cost = a_slice + b_slice * M_TILES
+m inner:  cost = b_slice + a_slice * N_TILES
+```
+
+`tile_seq` now resolves this at elaboration from the slice sizes (`ORDER=0`,
+auto), with `ORDER=1`/`ORDER=2` to force a walk. Auto is the default so a shape
+change cannot silently pick the expensive order, and the test asserts that auto
+matches the cheaper cost.
+
+### The correction worth recording
+
+An earlier draft of this section claimed the wrong order costs **26× in L2
+bandwidth at prefill 4k (1,799 vs 70 B/cycle against a 962 ceiling)**. That was
+a **with-cache** figure. The chain has no cache, so both orders issue the *same
+total requests* — measured in RTL at M=16/N=16: A is 256 requests for 128 unique
+groups and B 256 for 64, whichever order is selected.
+
+What the order changes is whether the repeats are **contiguous**, which is the
+precondition for any cache to hit. Measured on the same shape:
+
+| walk | B base changes | cold misses an ideal cache would take |
+|---|---|---|
+| `nt` inner | 7 | 8 |
+| `mt` inner | **1** | **2** |
+
+So the honest claim is: the order buys nothing today and makes the reuse
+**possible**; the 26× is what it becomes worth once something caches. Recording
+the difference matters, because "we reordered the loops and got 26×" is a result
+this design cannot yet deliver.
 
 ## 3. What the tests prove
 
@@ -166,7 +212,7 @@ with a modelled memory. Remaining gaps in the order they will bite:
 | gap | why it matters |
 |---|---|
 | L2 itself | `mem_*` is still an abstract delayed model |
-| A reuse across `n_tile` | the sequencer *orders* tiles for it but nothing caches A |
+| Operand reuse | the sequencer orders tiles so reuse is contiguous, but nothing caches A or B — measured, not assumed |
 | multi-layer chaining | layer `L+1` reads layer `L`'s output; C placement is undecided |
 | the 9–10% overhead | now measured, not modelled |
 | precision | one 8-bit datapath; fp16/fp8/fp4 are a numeric-contract project |

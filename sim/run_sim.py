@@ -77,6 +77,7 @@ def main() -> int:
         params["ABPV"] = 1
         params["BBPV"] = 1
         params["R_SPLIT"] = int(os.environ.get("R_SPLIT", "1"))
+        params["ORDER"] = int(os.environ.get("ORDER", "0"))
         params["FAULT_FREEZE_B"] = int(os.environ.get("FAULT_FREEZE_B", "0"))
     if top == "l2_chain":
         params["K_BLOCK"] = kblock

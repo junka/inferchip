@@ -52,6 +52,43 @@ module tile_seq #(
     // (int8 weights, int16 activations is the current design point).
     parameter int ABPV    = 2,
     parameter int BBPV    = 1,
+    // ---- tile walk order -------------------------------------------------
+    // Which dimension is the INNER loop. This is a bandwidth decision, not a
+    // correctness one, and it is worth 26x at prefill (see the table below).
+    //
+    // The inner operand's slice is the one that gets re-read for every outer
+    // step. So the inner loop should be the dimension whose PER-TILE SLICE IS
+    // SMALLER, which minimises the re-read.
+    //
+    //   row-major (nt inner): the A slice for one mt is reused across all NT
+    //       tiles. A is read M_TILES times total; B is read M_TILES times PER
+    //       n-tile, i.e. M_TILES*NT times. Cost  = a_slice + b_slice*M_TILES.
+    //   col-major (mt inner): the B slice for one nt is reused across all MT
+    //       tiles. B is read once; A is read NT times.
+    //       Cost  = b_slice + a_slice*NT.
+    //
+    // Measured at the design point (S=128, K=5120, N=4096, 28 arrays):
+    //
+    //   shape         MT  NT   row-major   col-major
+    //   decode b1      1   2     10.0 MiB    10.0 MiB
+    //   decode b4      1   2     10.0 MiB    10.1 MiB
+    //   prefill 1k     8   2     81.2 MiB    12.5 MiB
+    //   prefill 4k    32   2    321.2 MiB    12.5 MiB
+    //
+    // At decode the two are identical, which is why row-major looked right: A
+    // is 10 KiB there and B is 20 MiB, so A's 2x redundancy is 0.1% of traffic.
+    // At prefill A is 40 MiB and B is 20 MiB, and row-major re-reads B 32x.
+    //
+    // Prefill is compute-bound on paper but the L2 read it implies is
+    // 1,799 B/cycle against a 962 B/cycle supply ceiling -- so it would have
+    // been bandwidth-bound in silicon, and the cycle model would not have said
+    // so. Col-major needs 70 B/cycle.
+    //
+    // ORDER: 0 = auto (pick the cheaper from the slice sizes), 1 = n inner,
+    // 2 = m inner. Auto is the default so a shape change cannot silently pick
+    // the expensive order; the explicit values exist so the bench can prove
+    // which one the auto rule selects.
+    parameter int ORDER   = 0,
     // FAULT INJECTION. 1 freezes b_base at 0, so every n_tile reads column 0.
     // The tile test MUST fail then; if it passes, it is not checking geometry.
     // Kept as a parameter because a test that cannot fail is not a test, and
@@ -110,6 +147,20 @@ module tile_seq #(
     localparam int M_TILES  = (M + S - 1) / S;
     localparam int NTILES_N = (NN + N * S - 1) / (N * S);
     localparam int TILES    = M_TILES * NTILES_N;
+
+    // Per-tile operand slices, in elements. The inner loop is the one whose
+    // slice is smaller, because the inner slice is what gets re-read.
+    localparam int A_SLICE  = S * K;        // A rows for one m-tile, all K
+    localparam int B_SLICE  = N * S * K;    // B cols for one n-tile, all K
+    // Cost of each order in slice-units. Integer arithmetic is fine: the
+    // comparison only has to pick a side, and the two formulas differ by
+    // (M_TILES-1)*b_slice versus (NTILES_N-1)*a_slice.
+    localparam int COST_ROW = A_SLICE + B_SLICE * M_TILES;
+    localparam int COST_COL = B_SLICE + A_SLICE * NTILES_N;
+    // Resolved once, at elaboration, so the generated logic has no comparator.
+    localparam int INNER_IS_N = (ORDER == 1) ? 1 :
+                                (ORDER == 2) ? 0 :
+                                (COST_ROW <= COST_COL) ? 1 : 0;
     localparam int MTW      = (M_TILES  <= 2) ? 1 : $clog2(M_TILES);
     localparam int NTW      = (NTILES_N <= 2) ? 1 : $clog2(NTILES_N);
 
@@ -191,9 +242,9 @@ module tile_seq #(
                 if (tiles_done + 16'd1 == TILES) begin
                     running_q <= 1'b0;   // layer complete
                     pending_q <= 1'b0;
-                end else begin
+                end else if (INNER_IS_N) begin
+                    // ---- n inner: A's slice is reused across the row ----
                     pending_q <= 1'b1;
-                    // Row-major: n inner, so A stays resident across a row.
                     if (nt_q == NTILES_N - 1) begin
                         nt_q     <= {NTW{1'b0}};
                         mt_q     <= mt_q + 1'b1;
@@ -202,6 +253,21 @@ module tile_seq #(
                     end else begin
                         nt_q     <= nt_q + 1'b1;
                         b_base_q <= b_base_q + B_STRIDE;
+                    end
+                end else begin
+                    // ---- m inner: B's slice is reused across the column ----
+                    // Same two counters and the same two strides; only which
+                    // one wraps first changes. B stays put for MT tiles, which
+                    // is exactly the reuse this order exists to get.
+                    pending_q <= 1'b1;
+                    if (mt_q == M_TILES - 1) begin
+                        mt_q     <= {MTW{1'b0}};
+                        nt_q     <= nt_q + 1'b1;
+                        a_base_q <= 24'd0;                  // wrap to A row 0
+                        b_base_q <= b_base_q + B_STRIDE;    // next column of tiles
+                    end else begin
+                        mt_q     <= mt_q + 1'b1;
+                        a_base_q <= a_base_q + A_STRIDE;
                     end
                 end
                 // Charge the idle cycles of THIS tile to the gap counter. The

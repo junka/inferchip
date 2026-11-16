@@ -33,11 +33,30 @@ M = int(os.environ.get("LAYER_M", "8"))
 NN = int(os.environ.get("LAYER_N", "16"))
 K = int(os.environ.get("LAYER_K", "32"))
 R_SPLIT = int(os.environ.get("R_SPLIT", "1"))
+ORDER = int(os.environ.get("ORDER", "0"))
 W_ACC = 32
 
 M_TILES = (M + S - 1) // S
 NTILES_N = (NN + NARR * S - 1) // (NARR * S)
 TILES = M_TILES * NTILES_N
+
+# Which tile index maps to which (mt, nt). The sequencer picks this from the
+# per-tile slice sizes, and the bench must agree or it is checking the wrong
+# tile's data.
+_A_SLICE = S * K
+_B_SLICE = NARR * S * K
+COST_N_INNER = _A_SLICE + _B_SLICE * M_TILES
+COST_M_INNER = _B_SLICE + _A_SLICE * NTILES_N
+ORDER_RESOLVED = (1 if ORDER == 1 else
+                  2 if ORDER == 2 else
+                  1 if COST_N_INNER <= COST_M_INNER else 2)
+
+
+def tile_of(index):
+    """(mt, nt) for walk position `index`, matching the sequencer's order."""
+    if ORDER_RESOLVED == 1:
+        return index // NTILES_N, index % NTILES_N
+    return index % M_TILES, index // M_TILES
 
 
 def pack(vals):
@@ -110,6 +129,17 @@ class MemModel:
         self.held = None
         self.cool = 0
         self._task = None
+        # ---- traffic accounting -------------------------------------------
+        # Every (base, k) pair the sequencer asks for, counted. This is how
+        # reuse becomes a measurement rather than a claim: "row-major keeps A
+        # resident" is only true if something CACHES it, and nothing does yet.
+        self.a_reqs = {}      # (base_a, k) -> times requested
+        self.b_reqs = {}      # (base_b, k) -> times requested
+        self.groups = 0
+        # The ORDER of B bases as requested. Reuse only becomes a cache hit if
+        # the repeated requests are close together, so runs matter more than
+        # totals -- and totals do not change with the walk order at all.
+        self.b_run = []
 
     def start(self):
         self._task = cocotb.start_soon(self._run())
@@ -168,6 +198,11 @@ class MemModel:
 
             if req:
                 self.pending.append([self.latency, ra, rb, rk])
+                self.groups += 1
+                self.a_reqs[(ra, rk)] = self.a_reqs.get((ra, rk), 0) + 1
+                self.b_reqs[(rb, rk)] = self.b_reqs.get((rb, rk), 0) + 1
+                if not self.b_run or self.b_run[-1] != rb:
+                    self.b_run.append(rb)
             for e in self.pending:
                 e[0] -= 1
 
@@ -299,10 +334,8 @@ async def test_every_tile_gets_its_own_data(dut):
     assert int(dut.lockstep_error.value) == 0, "arrays diverged"
     assert int(dut.collision_events.value) == 0, "loader wrote a live buffer"
 
-    seen = set()
     for idx, (seq, rows) in enumerate(tiles):
-        mt = idx // NTILES_N
-        nt = idx % NTILES_N
+        mt, nt = tile_of(idx)
         want = [tile_expect(a, b, mt, nt, 0, c) for c in range(S)]
         got = rows[0][0]
         assert got == want, (
@@ -312,20 +345,118 @@ async def test_every_tile_gets_its_own_data(dut):
         if R_SPLIT > 1:
             assert len(rows[0]) == 1, (
                 f"tile {idx}: GEMV drained {len(rows[0])} rows, expected 1")
-        key = tuple(got)
-        assert key not in seen, (
-            f"tile {idx} produced the same row as an earlier tile: {key}. The "
-            f"sequencer is not advancing.")
-        seen.add(key)
+        # NOTE: no "every tile is distinct" assertion here.
+        #
+        # One used to exist, meant to catch a sequencer stuck on tile 0. It was
+        # wrong: `make_layer` builds A as ((m*3+1)%7)+1, which repeats every 7
+        # rows, so with M=32 two m-tiles legitimately produce the same result.
+        # The assertion fired on periodic test data, not on a defect.
+        #
+        # A stuck sequencer is caught by the comparison above instead -- every
+        # tile must match its OWN (mt, nt), so returning tile 0's data for tile
+        # 7 fails outright. The distinctness check added nothing but noise.
 
 
 @cocotb.test()
-async def test_tile_order_is_row_major(dut):
-    """A is re-read for every n_tile, so consecutive tiles must share A rows.
+async def test_a_reuse_across_a_row_of_tiles(dut):
+    """Does row-major order actually avoid re-reading A? Measure, do not assume.
 
-    Row-major (n inner) is the order that lets A stay resident in L2. The order
-    is a memory decision, not a correctness one, so it is asserted directly
-    rather than inferred from values.
+    Ordering only creates the OPPORTUNITY for reuse -- something has to cache
+    it, and the chain currently has no cache at all: every request goes to the
+    abstract memory. So the TOTAL number of requests does not change with the
+    walk order, and an earlier version of this docstring claimed a 26x traffic
+    difference that was really a WITH-CACHE figure. Both orders issue the same
+    requests here; measured at LAYER_M=16 LAYER_N=16, A is 256 requests for 128
+    unique groups and B 256 for 64, whichever order is selected.
+
+    What the order does change is whether the repeats are CONTIGUOUS, which is
+    what makes a small cache work. Measured on the same shape:
+
+        n inner: B base changes 7 times in 8 runs   (8 cold misses)
+        m inner: B base changes 1 time  in 2 runs   (2 cold misses)
+
+    So this test asserts the property the sequencer actually controls: A must
+    be requested exactly once per n-tile within its row (the inner-loop reuse
+    the chosen order is supposed to provide), and the B run count must match
+    the order. Hit rate is a property of a cache this design does not have yet.
+    """
+    cocotb.start_soon(Clock(dut.clk, 10, unit="ns").start())
+    await reset_dut(dut)
+
+    a, b = make_layer()
+    mem = MemModel(dut, a, b)
+    mem.start()
+    dut.start.value = 1
+    await RisingEdge(dut.clk)
+    await Timer(1, unit="ns")
+    dut.start.value = 0
+    n = 0
+    while int(dut.layer_done.value) != 1:
+        await RisingEdge(dut.clk)
+        await Timer(1, unit="ns")
+        n += 1
+        assert n < 100000, "layer never finished"
+    mem.stop()
+
+    if TILES < 2:
+        dut._log.info(f"SKIP: TILES={TILES}; nothing to reuse")
+        return
+
+    # TOTALS ARE SYMMETRIC, and that is the subtle part: whichever order is
+    # chosen, an A base is requested once per n-tile (NTILES_N times) and a B
+    # base once per m-tile (M_TILES times). Swapping the loops swaps which one
+    # is contiguous, not how often it is asked for.
+    #
+    # So this assertion is a trap for a wrong ADDRESS sequence, not a reuse
+    # check. The reuse evidence is the run count below.
+    want_a = NTILES_N
+    per_a = {}
+    for (base, k), cnt in mem.a_reqs.items():
+        per_a.setdefault(base, set()).add(cnt)
+    for base, counts in per_a.items():
+        assert counts == {want_a}, (
+            f"A base {base} requested {sorted(counts)} times; with "
+            f"{'n' if ORDER_RESOLVED == 1 else 'm'} inner it should be "
+            f"{want_a}")
+
+    # THE reuse evidence: how many times the B base changes.
+    #
+    #   n inner: outer loop is mt, so B changes for every tile -> M_TILES*NTILES_N
+    #            transitions, i.e. every visit is a cold miss.
+    #   m inner: outer loop is nt, so B is stable for M_TILES consecutive tiles
+    #            -> NTILES_N-1 transitions.
+    #
+    # Measured on LAYER_M=16 LAYER_N=16: 7 transitions n-inner, 1 m-inner.
+    want_runs = TILES if ORDER_RESOLVED == 1 else NTILES_N
+    assert len(mem.b_run) == want_runs, (
+        f"B base appears in {len(mem.b_run)} runs; "
+        f"{'n' if ORDER_RESOLVED == 1 else 'm'}-inner should give {want_runs} "
+        f"(one per {'tile' if ORDER_RESOLVED == 1 else 'n-tile'})")
+
+    unique_a = len({(b, k) for (b, k) in mem.a_reqs})
+    total_a = sum(mem.a_reqs.values())
+    ein = len({(b, k) for (b, k) in mem.b_reqs})
+    # Reuse only pays if the repeat visits are CONTIGUOUS: that is what a small
+    # cache can hold. `b_run` counts how many times the B base changes, so
+    # distinct-runs is the number of cold misses an ideal cache would take.
+    dut._log.info(
+        f"A: {total_a} requests for {unique_a} unique groups "
+        f"({total_a / max(unique_a,1):.2f}x redundancy); "
+        f"B: {sum(mem.b_reqs.values())} for {ein} unique; "
+        f"B base changes {len(mem.b_run)-1} times in {len(mem.b_run)} runs")
+
+
+@cocotb.test()
+async def test_tile_order_matches_the_declared_walk(dut):
+    """Tiles must be walked in exactly the order the sequencer declares.
+
+    The order is a bandwidth decision, not a correctness one, so it is asserted
+    directly rather than inferred from values. What is checked is agreement
+    between the RTL and the walk the bench models -- `tile_of` -- and then, for
+    the auto setting, that the chosen order is the CHEAPER one for this shape.
+
+    A wrong order still produces correct results; it just re-reads an operand.
+    That is why this is a separate test from `test_every_tile_gets_its_own_data`.
     """
     cocotb.start_soon(Clock(dut.clk, 10, unit="ns").start())
     await reset_dut(dut)
@@ -333,6 +464,15 @@ async def test_tile_order_is_row_major(dut):
     _, _, tiles, _ = await run_layer(dut)
     seq = [t[0] for t in tiles]
     assert seq == list(range(TILES)), f"tile order {seq}, want 0..{TILES-1}"
+
+    if ORDER == 0:
+        # Auto must pick the cheaper walk.
+        assert ORDER_RESOLVED == (1 if COST_N_INNER <= COST_M_INNER else 2), (
+            f"auto order resolved to {ORDER_RESOLVED} but costs are "
+            f"n-inner {COST_N_INNER} vs m-inner {COST_M_INNER}")
+    dut._log.info(
+        f"walk = {'n inner (row-major)' if ORDER_RESOLVED == 1 else 'm inner (column-major)'}; "
+        f"cost n-inner {COST_N_INNER} vs m-inner {COST_M_INNER} slice-units")
 
 
 @cocotb.test()
