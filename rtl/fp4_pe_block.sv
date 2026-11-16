@@ -110,52 +110,67 @@ module fp4_pe_block #(
     // the block's operands load, apply the latch at the boundary.
     reg signed [W_SCALE-1:0] blk_exp;  // exponent of the block in acc_blk
 
-    // -- the rescale: one barrel shift, in units of 2**-F_BITS ---------------
+    // -- the rescale: pipelined, because the boundary is 32 cycles apart -------
     //
-    // A block sum of acc_blk quarter-units is worth  acc_blk/4 * 2**E  in real
-    // units. In acc_row's unit (2**-F_BITS) that is  acc_blk * 2**(E+F-2), so
-    // the shift is  E + F_BITS - 2.  Both E and the shift can be negative.
+    // WHY NOT ONE CYCLE. The shift-then-saturate chain measured 16 levels of
+    // logic (make timing: fp4_pe 33 -> fp4_pe_block 49), making this the
+    // longest path in the design -- longer than a whole layer's sequencer at
+    // 43. Splitting it across registers is free *here* for a reason specific to
+    // this block: a boundary occurs once per microscaling block (32 MACs), and
+    // the array refills for 2S-1 cycles after one. So the rescale has ~255
+    // cycles to complete and nothing reads acc_row in the meantime.
     //
-    // Widen acc_blk by F_BITS before shifting so a positive shift cannot drop
-    // high bits, and shift right with an arithmetic slice for negative shifts.
-    // The guard width covers the widest legal case, |shift| <= W_SCALE.
+    //   stage 1 (the boundary cycle) : capture the block sum and its exponent
+    //   stage 2                      : barrel-shift and saturate
+    //   stage 3                      : add into acc_row
+    //
+    // The add is then a plain register-to-register operand, so each stage is
+    // one shift's or one adder's worth of depth rather than all three.
+    //
+    // A block sum of acc_blk quarter-units is worth acc_blk/4 * 2**E in real
+    // units. In acc_row's unit (2**-F_BITS) that is acc_blk * 2**(E+F-2), so
+    // the shift is E + F_BITS - 2. Both E and the shift can be negative, and a
+    // negative shift amount is undefined-ish in Verilog without a warning, so
+    // the amount is split into a left and a right case explicitly.
     localparam int W_EXT = W_ACC + F_BITS + W_SCALE;
 
+    // -- stage 1: capture ----------------------------------------------------
+    reg signed [W_ACC-1:0]   s1_sum;
+    reg signed [W_SCALE-1:0] s1_exp;
+    reg                      s1_strt;
+    reg                      s1_vld;
+
+    // -- stage 2: shift + saturate -------------------------------------------
     wire signed [W_SCALE-1:0] sh_raw =
-        blk_exp + $signed(W_SCALE'(F_BITS)) - $signed(W_SCALE'(2));
+        s1_exp + $signed(W_SCALE'(F_BITS)) - $signed(W_SCALE'(2));
+    wire       sh_neg = sh_raw < 0;
+    wire [7:0] sh_mag = sh_neg ? (-sh_raw) : sh_raw;
 
-    // Split into a left shift and a right shift so neither operand is ever a
-    // negative amount. A negative amount in a Verilog shift is undefined-ish
-    // and Yosys will not warn.
-    wire        sh_neg  = sh_raw < 0;
-    wire [7:0]  sh_mag  = sh_neg ? (-sh_raw) : sh_raw;
+    wire signed [W_EXT-1:0] s1_ext =
+        {{(W_EXT-W_ACC){s1_sum[W_ACC-1]}}, s1_sum};
 
-    wire signed [W_EXT-1:0] blk_ext =
-        {{(W_EXT-W_ACC){acc_blk[W_ACC-1]}}, acc_blk};
-
-    // Left-shifted by up to W_SCALE, then truncated back to acc_row's width.
-    wire signed [W_EXT-1:0] blk_lsh =
-        (sh_mag >= W_EXT) ? {W_EXT{1'b0}} : (blk_ext <<< sh_mag);
-    wire signed [W_EXT-1:0] blk_rsh =
-        (sh_mag >= W_EXT) ? {W_EXT{blk_ext[W_EXT-1]}} : (blk_ext >>> sh_mag);
-
-    wire signed [W_EXT-1:0] blk_scaled_ext = sh_neg ? blk_rsh : blk_lsh;
+    wire signed [W_EXT-1:0] s1_lsh =
+        (sh_mag >= W_EXT) ? {W_EXT{1'b0}} : (s1_ext <<< sh_mag);
+    wire signed [W_EXT-1:0] s1_rsh =
+        (sh_mag >= W_EXT) ? {W_EXT{s1_ext[W_EXT-1]}} : (s1_ext >>> sh_mag);
+    wire signed [W_EXT-1:0] s1_shifted = sh_neg ? s1_rsh : s1_lsh;
 
     // Saturation rather than wraparound. A wrapped accumulator looks like a
     // plausible small number, which is exactly the sort of bug that survives a
     // whole test suite; a saturated one is at least visibly wrong.
-    //
-    // Fits iff every bit above W_ACC-1 equals blk_scaled_ext[W_ACC-1], i.e. iff
-    // the sign extension agrees.
     wire signed [W_EXT-1:0] ext_max =
         $signed({{(W_EXT-W_ACC){1'b0}}, 1'b0, {(W_ACC-1){1'b1}}});
     wire signed [W_EXT-1:0] ext_min =
         $signed({{(W_EXT-W_ACC){1'b1}}, 1'b1, {(W_ACC-1){1'b0}}});
 
-    wire signed [W_ACC-1:0] blk_scaled =
-        (blk_scaled_ext > ext_max) ? $signed({1'b0, {(W_ACC-1){1'b1}}}) :
-        (blk_scaled_ext < ext_min) ? $signed({1'b1, {(W_ACC-1){1'b0}}}) :
-        blk_scaled_ext[W_ACC-1:0];
+    wire signed [W_ACC-1:0] s2_val =
+        (s1_shifted > ext_max) ? $signed({1'b0, {(W_ACC-1){1'b1}}}) :
+        (s1_shifted < ext_min) ? $signed({1'b1, {(W_ACC-1){1'b0}}}) :
+        s1_shifted[W_ACC-1:0];
+
+    reg signed [W_ACC-1:0] s2_val_q;
+    reg                    s2_strt;
+    reg                    s2_vld;
 
     always @(posedge clk) begin
         if (!rst_n) begin
@@ -166,21 +181,46 @@ module fp4_pe_block #(
             acc_blk   <= {W_ACC{1'b0}};
             acc_row   <= {W_ACC{1'b0}};
             blk_exp   <= {W_SCALE{1'b0}};
+            s1_sum    <= {W_ACC{1'b0}};
+            s1_exp    <= {W_SCALE{1'b0}};
+            s1_strt   <= 1'b0;
+            s1_vld    <= 1'b0;
+            s2_val_q  <= {W_ACC{1'b0}};
+            s2_strt   <= 1'b0;
+            s2_vld    <= 1'b0;
         end else if (en) begin
             a_out     <= a_in;
             b_out     <= b_in;
             clear_out <= clear_in;
             scale_out <= scale_exp;
 
-            if (clear_in) begin
-                // Block boundary. acc_row consumes the OLD acc_blk *and the OLD
-                // blk_exp* while acc_blk restarts -- two accumulators, one
-                // cycle (§4e). Both reads are non-blocking, so the add and the
-                // restart cannot race.
-                if (start_in)
-                    acc_row <= blk_scaled;
+            // ---- stage 1: at the boundary, capture the finished block -------
+            // acc_blk holds the PREVIOUS block's sum on this cycle, and so does
+            // blk_exp -- that pairing is the whole point of latching the
+            // exponent with the data (see blk_exp's comment).
+            s1_sum  <= acc_blk;
+            s1_exp  <= blk_exp;
+            s1_strt <= start_in;
+            s1_vld  <= clear_in;
+
+            // ---- stage 2: shift and saturate (s1_* are inputs here) ---------
+            s2_val_q <= s2_val;
+            s2_strt  <= s1_strt;
+            s2_vld   <= s1_vld;
+
+            // ---- stage 3: add into the row total ---------------------------
+            // start_in ZEROES rather than accumulates: clear_in marks both a
+            // tile start and a block boundary, and without the distinction the
+            // array carries the previous tile's rows into the next one.
+            if (s2_vld) begin
+                if (s2_strt)
+                    acc_row <= s2_val_q;
                 else
-                    acc_row <= acc_row + blk_scaled;
+                    acc_row <= acc_row + s2_val_q;
+            end
+
+            // The MAC side is untouched by the rescale's pipelining.
+            if (clear_in) begin
                 acc_blk <= prod_ext;
                 blk_exp <= scale_exp;   // this block's exponent, latched
             end else begin

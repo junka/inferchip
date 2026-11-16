@@ -38,6 +38,11 @@ sys.path.insert(0, str(ROOT))
 from model.precision import FP4_E2M1, round_to_format  # noqa: E402
 
 CLK_NS = 4
+# The rescale is PIPELINED in rtl/fp4_pe_block.sv: capture the finished block,
+# shift/saturate, then add into acc_row. Three stages, and it is free because a
+# boundary is 32 MAC cycles apart with nothing reading acc_row in between.
+# The bench must therefore wait this many enabled cycles after the last block.
+PIPELINE_DEPTH = 3
 F_BITS = int(os.environ.get("F_BITS", "12"))
 BLOCK = 4          # matches CODES below; block-32 is a parameter sweep
 
@@ -119,16 +124,28 @@ async def test_a_block_boundary_costs_no_extra_cycle(dut):
     await RisingEdge(dut.clk)
     cycles += 1
 
+    # The pipeline must flush through its stages before acc_row is final. These
+    # are per-ROW, not per-boundary: PIPELINE_DEPTH of them regardless of how
+    # many blocks ran.
+    mac_and_drain = cycles
+    for _ in range(PIPELINE_DEPTH):
+        await RisingEdge(dut.clk)
+        cycles += 1
+
     dut.en.value = 0
     dut.clear_in.value = 0
     dut.start_in.value = 0
     await Timer(1, units="ns")
 
-    assert cycles == total_macs + 1, (
-        f"{cycles} cycles for {total_macs} MACs + 1 drain")
-    assert cycles != total_macs + n_blocks, (
-        f"{cycles} cycles means a rescale cycle per boundary; the boundary "
-        f"rescale is supposed to ride the clear wavefront for free")
+    assert mac_and_drain == total_macs + 1, (
+        f"{mac_and_drain} cycles for {total_macs} MACs + 1 drain; the "
+        f"boundary itself is supposed to be free")
+    assert cycles == total_macs + 1 + PIPELINE_DEPTH, (
+        f"{cycles} total cycles; the pipeline flush is per-row, not "
+        f"per-boundary")
+    # The regression this guards against: a rescale cycle per boundary.
+    assert cycles != total_macs + n_blocks + PIPELINE_DEPTH, (
+        f"{cycles} cycles means a rescale cycle at every block boundary")
 
 
 @cocotb.test()
@@ -161,6 +178,10 @@ async def test_block_sum_matches_the_reference_quantiser(dut):
     dut.clear_in.value = 1
     dut.start_in.value = 0
     await RisingEdge(dut.clk)
+
+    # Let the pipelined rescale land before reading acc_out.
+    for _ in range(PIPELINE_DEPTH):
+        await RisingEdge(dut.clk)
 
     dut.en.value = 0
     dut.clear_in.value = 0
@@ -214,6 +235,10 @@ async def test_two_blocks_accumulate_with_their_own_scales(dut):
     dut.start_in.value = 0
     await RisingEdge(dut.clk)
 
+    # Let the pipelined rescale land before reading acc_out.
+    for _ in range(PIPELINE_DEPTH):
+        await RisingEdge(dut.clk)
+
     dut.en.value = 0
     dut.clear_in.value = 0
     await Timer(1, units="ns")
@@ -257,6 +282,10 @@ async def test_negative_exponent_shifts_right(dut):
     dut.clear_in.value = 1
     dut.start_in.value = 0
     await RisingEdge(dut.clk)
+
+    # Let the pipelined rescale land before reading acc_out.
+    for _ in range(PIPELINE_DEPTH):
+        await RisingEdge(dut.clk)
 
     dut.en.value = 0
     dut.clear_in.value = 0
