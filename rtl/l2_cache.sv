@@ -55,15 +55,33 @@ module l2_cache #(
     parameter int LINES   = 8,
     parameter int AW      = 16,      // k index width
     parameter int BW      = 24,      // base address width
+    // Requests buffered ahead of the tag search. The cache serves one request
+    // at a time (a miss must not be overtaken by a later hit), so without a
+    // queue it backs up to the loader on cycle one. The loader pushes a request
+    // every cycle it is behind and, like any streaming producer, assumes the
+    // memory accepts a queue rather than one word at a time.
+    //
+    // Measured with QDEPTH=0 (queue bypassed and `req_ready` ignored): four
+    // requests issued, ONE served, three silently dropped. That is the whole
+    // reason this queue exists -- a dropped fetch returns the wrong k to a
+    // reduction, which is corruption rather than a slowdown.
+    parameter int QDEPTH  = 4,
     // FAULT INJECTION. 1 ignores `resp_ready` and drops the response after one
     // cycle, which is the bug this block's hold logic exists to prevent. The
     // hold test MUST fail then; a test that cannot fail is not a test.
-    parameter int FAULT_DROP_RESPONSE = 0
+    parameter int FAULT_DROP_RESPONSE = 0,
+    // FAULT INJECTION. 1 makes the queue accept every presented request
+    // regardless of occupancy, which is what the interface looked like before
+    // the queue existed: the loader's burst overruns it and requests are lost.
+    // The burst test MUST fail then.
+    parameter int FAULT_DROP_REQ = 0
 ) (
     input  wire                          clk,
     input  wire                          rst_n,
 
     // ---- request side (from the loader) --------------------------------
+    // Full valid/ready: `req` is accepted only when `req_ready` is high. The
+    // loader does not check it -- see QDEPTH -- so the queue absorbs the burst.
     input  wire                          req,
     input  wire [AW-1:0]                 req_k,
     input  wire [BW-1:0]                 req_base_a,
@@ -104,6 +122,35 @@ module l2_cache #(
     output reg  [31:0]                   stall_cycles
 );
 
+    // ---- request queue ---------------------------------------------------
+    // A small circular buffer in front of the tag search. `head` is the oldest
+    // entry, which is the one being served, so responses leave in request
+    // order -- a requirement, not a convenience: the loader writes each
+    // response to the k-block position it asked for, so a reordered response
+    // would land in the wrong place.
+    localparam int QW = (QDEPTH <= 2) ? 1 : $clog2(QDEPTH);
+
+    reg [AW-1:0] q_k    [0:QDEPTH-1];
+    reg [BW-1:0] q_ba   [0:QDEPTH-1];
+    reg [BW-1:0] q_bb   [0:QDEPTH-1];
+    reg [QW-1:0] q_head;
+    reg [QW-1:0] q_tail;
+    reg [QW:0]   q_count;
+
+    wire q_empty = (q_count == 0);
+    wire q_full  = (q_count == QDEPTH[QW:0]);
+
+    // The entry currently being searched / fetched is the head of the queue.
+    wire [AW-1:0] head_k  = q_k[q_head];
+    wire [BW-1:0] head_ba = q_ba[q_head];
+    wire [BW-1:0] head_bb = q_bb[q_head];
+    // Head is consumed when its response is finally taken.
+    wire          head_pop = (st_q == ST_RESP) && resp_valid &&
+                             (resp_ready || FAULT_DROP_RESPONSE);
+
+    // Accept into the tail whenever there is room.
+    wire q_push = req && !q_full;
+
     localparam int TW = BW + BW + AW;         // tag width
     localparam int LW = 8 * S * LD_WAYS;      // A bytes per fused group
     localparam int BWIDE = 8 * S * LD_WAYS * N;
@@ -122,7 +169,7 @@ module l2_cache #(
     reg signed [LW-1:0]         dat_a [0:LINES-1];
     reg signed [BWIDE-1:0]      dat_b [0:LINES-1];
 
-    wire [TW-1:0] req_tag = {req_base_a, req_base_b, req_k};
+    wire [TW-1:0] req_tag = {head_ba, head_bb, head_k};
 
     // ---- associativity: every line compared in parallel ------------------
     // `hit_vec` and `match` are combinational, which at LINES=8..64 is a wide
@@ -181,7 +228,9 @@ module l2_cache #(
     reg [TW-1:0] fill_tag;
     reg          resp_is_fill;  // response carries fresh data, not a hit
 
-    assign req_ready = (st_q == ST_IDLE);
+    // Space for one more request. The loader may present a request every cycle,
+    // so this is what stops the burst from being dropped.
+    assign req_ready = FAULT_DROP_REQ ? 1'b1 : !q_full;
     assign bk_ready  = (st_q == ST_FETCH);
 
     // The response register holds one fused group either way, so hit and miss
@@ -207,6 +256,9 @@ module l2_cache #(
             hits         <= 32'd0;
             misses       <= 32'd0;
             stall_cycles <= 32'd0;
+            q_head       <= {QW{1'b0}};
+            q_tail       <= {QW{1'b0}};
+            q_count      <= {(QW+1){1'b0}};
             for (i = 0; i < LINES; i = i + 1) begin
                 valid[i] <= 1'b0;
                 age[i]   <= {AGEW{1'b0}};
@@ -218,7 +270,10 @@ module l2_cache #(
             case (st_q)
                 ST_IDLE: begin
                     resp_valid <= 1'b0;
-                    if (req) begin
+                    // Serve the oldest queued request, not whatever is on the
+                    // input this cycle. Order is preserved because only the
+                    // head is ever searched.
+                    if (!q_empty) begin
                         if (hit) begin
                             // ---- hit: the group is already on die ----------
                             hits       <= hits + 32'd1;
@@ -231,9 +286,9 @@ module l2_cache #(
                             // ---- miss: ask the backing store ---------------
                             misses     <= misses + 32'd1;
                             bk_req     <= 1'b1;
-                            bk_k       <= req_k;
-                            bk_base_a  <= req_base_a;
-                            bk_base_b  <= req_base_b;
+                            bk_k       <= head_k;
+                            bk_base_a  <= head_ba;
+                            bk_base_b  <= head_bb;
                             fill_tag   <= req_tag;
                             fill_idx   <= victim;
                             st_q       <= ST_FETCH;
@@ -274,6 +329,27 @@ module l2_cache #(
                     end
                 end
             endcase
+
+            // ---- queue pointers -------------------------------------------
+            // Push and pop are independent, so both are applied from their own
+            // condition rather than in an else-chain. Doing it in a chain is
+            // how a simultaneous push and pop loses one of them, and the
+            // failure looks like "the queue slowly fills" for no visible
+            // reason.
+            if (q_push) begin
+                q_k[q_tail]  <= req_k;
+                q_ba[q_tail] <= req_base_a;
+                q_bb[q_tail] <= req_base_b;
+                q_tail       <= (q_tail == QDEPTH[QW-1:0] - 1'b1) ? {QW{1'b0}}
+                                                               : q_tail + 1'b1;
+            end
+            if (head_pop)
+                q_head <= (q_head == QDEPTH[QW-1:0] - 1'b1) ? {QW{1'b0}}
+                                                            : q_head + 1'b1;
+
+            // Net occupancy: +1 on push, -1 on pop, both or neither.
+            q_count <= q_count + (q_push ? 1'b1 : 1'b0)
+                               - (head_pop ? 1'b1 : 1'b0);
 
             // ---- age maintenance ------------------------------------------
             // On a hit or an install, the used line becomes youngest and

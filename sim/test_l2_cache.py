@@ -286,6 +286,60 @@ async def test_response_is_held_until_taken(dut):
 
 
 @cocotb.test()
+async def test_a_burst_of_requests_is_not_dropped(dut):
+    """THE reason the cache has a request queue.
+
+    The loader pushes a request every cycle it is behind and does NOT check
+    `req_ready` -- it treats the memory as a queue. The cache serves one request
+    at a time, so without a queue it accepts the first and silently discards the
+    rest.
+
+    Measured before the queue existed: four requests issued, ONE served, three
+    dropped. A dropped fetch returns the wrong k to a reduction, which is
+    corruption rather than a slowdown, so this is not a throughput nicety.
+
+    The test issues a burst and requires every request to be accounted for.
+    """
+    cocotb.start_soon(Clock(dut.clk, 10, unit="ns").start())
+    await reset_dut(dut)
+    back = Backing(dut, latency=2)
+    back.start()
+
+    n = 6
+    dut.resp_ready.value = 1
+    dut.req.value = 1
+    for k in range(n):
+        dut.req_k.value = k
+        dut.req_base_a.value = k
+        dut.req_base_b.value = 0
+        # Honour back-pressure: the queue is finite, and a request presented
+        # while `req_ready` is low is exactly what must NOT be lost.
+        guard = 0
+        while int(dut.req_ready.value) != 1:
+            await RisingEdge(dut.clk)
+            await Timer(1, unit="ns")
+            guard += 1
+            assert guard < 200, f"req_ready never asserted for k={k}"
+        await RisingEdge(dut.clk)
+        await Timer(1, unit="ns")
+    dut.req.value = 0
+
+    for _ in range(400):
+        await RisingEdge(dut.clk)
+        await Timer(1, unit="ns")
+        if int(dut.hits.value) + int(dut.misses.value) >= n:
+            break
+
+    total = int(dut.hits.value) + int(dut.misses.value)
+    assert total == n, (
+        f"{n} requests issued, {total} accounted for "
+        f"({int(dut.hits.value)} hits + {int(dut.misses.value)} misses) -- "
+        f"the queue dropped {n - total}")
+
+    back.stop()
+
+
+@cocotb.test()
 async def test_the_reuse_the_model_predicts(dut):
     """The measurement the whole block exists for.
 

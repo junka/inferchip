@@ -86,6 +86,7 @@ def main() -> int:
         params["LINES"] = int(os.environ.get("CACHE_LINES", "8"))
         params["FAULT_DROP_RESPONSE"] = int(
             os.environ.get("FAULT_DROP_RESPONSE", "0"))
+        params["FAULT_DROP_REQ"] = int(os.environ.get("FAULT_DROP_REQ", "0"))
     if top == "l2_chain":
         params["K_BLOCK"] = kblock
         params["READY_CHECK"] = int(os.environ.get("READY_CHECK", "1"))

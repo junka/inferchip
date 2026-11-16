@@ -78,13 +78,50 @@ faults:
 | repeat of the same group hits | simplest reuse |
 | one operand changing defeats the hit | **the product bound, in RTL** |
 | response is held until taken | fault-injected, see above |
+| a burst of requests is not dropped | every request accounted for |
 | the reuse the model predicts | 0% below the working set, 50% above it |
 
 The third is the one that matters beyond this block: holding A constant and
 varying B is a *miss*, because a stored line is the pair. That is why the
 fused request cannot beat `P(A)×P(B)` however much storage exists.
 
-## 4. What this does not establish
+## 4. The request queue, and the requests it was losing
+
+The cache serves one request at a time — a miss must not be overtaken by a
+later hit — but `l2_loader` presents a request **every cycle it is behind** and
+does not check `req_ready`. It treats the memory as a queue, which is what any
+streaming producer does.
+
+Measured before the queue existed, issuing four requests back to back:
+
+```
+k=0 req_ready=0  k=1 req_ready=0  k=2 req_ready=0  k=3 req_ready=1
+FINAL hits=0 misses=1        (4 requests issued)
+```
+
+**One served, three silently dropped.** A dropped fetch returns the wrong `k`
+to a reduction, so this is corruption rather than a slowdown — the same class
+of failure as the phantom k-block in `docs/l2-chain.md` §6, and just as
+invisible without a counter that accounts for every request.
+
+A `QDEPTH`-entry circular queue now sits in front of the tag search. Only the
+head is ever searched, which is what keeps responses in request order — and
+order is required, not convenient: the loader writes each response to the
+`k`-block position it asked for, so a reordered response lands in the wrong
+place. After the queue, the same burst accounts for all four, and six for six.
+
+Push and pop update their pointers from their own conditions rather than in an
+`else`-chain. Chaining them is how a simultaneous push and pop loses one, and
+the symptom is "the queue slowly fills" with no visible cause.
+
+Both regressions are fault-injectable:
+
+| fault | flag | test that must fail |
+|---|---|---|
+| response dropped after one cycle | `FAULT_DROP_RESPONSE=1` | `test_response_is_held_until_taken` |
+| requests lost to a burst | `FAULT_DROP_REQ=1` | `test_a_burst_of_requests_is_not_dropped` |
+
+## 5. What this does not establish
 
 - **The scratchpad controller does not exist.** This measures a bound; reaching
   it by scheduling is the real work, and `docs/cache.md` §4 explains why the

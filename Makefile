@@ -163,6 +163,7 @@ sim-cache:
 # cycle is the bug the hold test exists to catch.
 sim-cache-fault:
 	TOP=l2_cache TEST_MODULE=test_l2_cache ARRAY_S=4 N_ARR=2 CACHE_LINES=8 FAULT_DROP_RESPONSE=1 $(PY) sim/run_sim.py || true
+	TOP=l2_cache TEST_MODULE=test_l2_cache ARRAY_S=4 N_ARR=2 FAULT_DROP_REQ=1 $(PY) sim/run_sim.py || true
 
 # Does the tile test actually discriminate? Freezing b_base makes every n_tile
 # read column 0 and the test must fail. A test that cannot fail is not a test.
