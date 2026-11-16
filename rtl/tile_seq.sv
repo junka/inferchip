@@ -52,6 +52,22 @@ module tile_seq #(
     // (int8 weights, int16 activations is the current design point).
     parameter int ABPV    = 2,
     parameter int BBPV    = 1,
+    // ---- memory level ---------------------------------------------------
+    // CACHED=0 talks to the abstract `mem_*` port, as every earlier bench did.
+    // CACHED=1 puts `l2_cache` between this sequencer and memory.
+    //
+    // THIS is a parameter where `l2_chain_cached` is a separate module, and the
+    // difference is deliberate. `l2_chain` has two genuinely different timing
+    // behaviours (stall on a miss versus stall only on latency), so a flag
+    // there would make one module mean two things and would leave the existing
+    // bench testing a branch instead of a block. Here the sequencer logic is
+    // identical either way -- only which child it instantiates changes, and
+    // both children present the same ports. Duplicating 300 lines of walk
+    // logic to add a cache would guarantee the two copies drift.
+    parameter int CACHED  = 0,
+    // Cache geometry, used only when CACHED=1.
+    parameter int LINES   = 8,
+    parameter int QDEPTH  = 4,
     // ---- tile walk order -------------------------------------------------
     // Which dimension is the INNER loop. This is a bandwidth decision, not a
     // correctness one, and it is worth 26x at prefill (see the table below).
@@ -137,7 +153,11 @@ module tile_seq #(
     // per-tile cost the cycle model does NOT charge for, so it is counted
     // rather than assumed.
     output reg  [31:0]                   inter_tile_cycles,
-    output reg  [15:0]                   tiles_done
+    output reg  [15:0]                   tiles_done,
+    // What the memory level achieved. Zero when CACHED=0.
+    output wire [31:0]                   l2_hits,
+    output wire [31:0]                   l2_misses,
+    output wire [31:0]                   l2_stall_cycles
 );
 
     // ---- tile geometry ----------------------------------------------------
@@ -336,10 +356,52 @@ module tile_seq #(
     assign layer_done = chain_done_any && (tiles_done + 16'd1 == TILES);
     assign busy       = running_q;
 
-    l2_chain #(
-        .S(S), .K_BLOCK(K_BLOCK), .N_KB(N_KB), .N(N), .W_ACC(W_ACC), .AW(AW),
-        .R_SPLIT(R_SPLIT), .LD_WAYS(LD_WAYS), .MAX_OUT(MAX_OUT)
-    ) u_chain (
+    generate
+        if (CACHED) begin : G_CACHED
+            l2_chain_cached #(
+                .S(S), .K_BLOCK(K_BLOCK), .N_KB(N_KB), .N(N), .W_ACC(W_ACC),
+                .AW(AW), .R_SPLIT(R_SPLIT), .LD_WAYS(LD_WAYS),
+                .MAX_OUT(MAX_OUT), .LINES(LINES), .QDEPTH(QDEPTH)
+            ) u_chain (
+                .clk              (clk),
+                .rst_n            (rst_n),
+                .start            (tile_start),
+                .base_a           (a_base),
+                .base_b           (b_base),
+                .all_done         (),
+                .mem_addr         (mem_addr),
+                .mem_base_a       (mem_base_a),
+                .mem_base_b       (mem_base_b),
+                .mem_req          (mem_req),
+                .mem_valid        (mem_valid),
+                .mem_ready        (mem_ready),
+                .mem_a            (mem_a),
+                .mem_b            (mem_b),
+                .drain            (drain_w),
+                .drain_valid      (drain_valid),
+                .drain_done       (drain_done),
+                .drain_data       (drain_data),
+                .groups_loaded    (),
+                .starve_cycles    (starve_cycles),
+                .collision_events (collision_events),
+                .lockstep_error   (lockstep_error),
+                .reduce_done      (chain_done),
+                .busy             (chain_busy),
+                .idle             (chain_idle),
+                .l2_hits          (l2_hits),
+                .l2_misses        (l2_misses),
+                .l2_stall_cycles  (l2_stall_cycles)
+            );
+        end else begin : G_PLAIN
+            assign l2_hits         = 32'd0;
+            assign l2_misses       = 32'd0;
+            assign l2_stall_cycles = 32'd0;
+
+            l2_chain #(
+                .S(S), .K_BLOCK(K_BLOCK), .N_KB(N_KB), .N(N), .W_ACC(W_ACC),
+                .AW(AW), .R_SPLIT(R_SPLIT), .LD_WAYS(LD_WAYS),
+                .MAX_OUT(MAX_OUT)
+            ) u_chain (
         .clk              (clk),
         .rst_n            (rst_n),
         .start            (tile_start),
@@ -362,10 +424,12 @@ module tile_seq #(
         .starve_cycles    (starve_cycles),
         .collision_events (collision_events),
         .lockstep_error   (lockstep_error),
-        .reduce_done      (chain_done),
-        .busy             (chain_busy),
-        .idle             (chain_idle)
-    );
+                .reduce_done      (chain_done),
+                .busy             (chain_busy),
+                .idle             (chain_idle)
+            );
+        end
+    endgenerate
 
 endmodule
 

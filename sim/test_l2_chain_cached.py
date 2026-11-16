@@ -103,7 +103,7 @@ class Backing:
             await RisingEdge(dut.clk)
             # Pre-update view: exactly what the DUT sampled at the edge.
             req = int(dut.mem_req.value) == 1
-            rk = int(dut.mem_k.value)
+            rk = int(dut.mem_addr.value)
             ra = int(dut.mem_base_a.value)
             rb = int(dut.mem_base_b.value)
             ready = self.held is not None and int(dut.mem_ready.value) == 1

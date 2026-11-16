@@ -147,6 +147,11 @@ sim-tiles:
 	# operand differs. Auto picks the cheaper one per shape.
 	TOP=tile_seq TEST_MODULE=test_tile_seq ARRAY_S=4 K_BLOCK=16 N_KB=2 N_ARR=2 ORDER=1 LAYER_M=16 LAYER_N=16 LAYER_K=32 $(PY) sim/run_sim.py
 	TOP=tile_seq TEST_MODULE=test_tile_seq ARRAY_S=4 K_BLOCK=16 N_KB=2 N_ARR=2 ORDER=2 LAYER_M=16 LAYER_N=16 LAYER_K=32 $(PY) sim/run_sim.py
+	# A whole layer with the memory level in the path. This is where the fused
+	# request's reuse is measured where it actually matters -- and it is ZERO,
+	# which corrects what the single-reduction result suggested.
+	TOP=tile_seq TEST_MODULE=test_tile_seq ARRAY_S=4 K_BLOCK=16 N_KB=2 N_ARR=2 CACHED=1 CACHE_LINES=64 LAYER_M=16 LAYER_N=16 LAYER_K=32 $(PY) sim/run_sim.py
+	TOP=tile_seq TEST_MODULE=test_tile_seq ARRAY_S=4 K_BLOCK=16 N_KB=2 N_ARR=2 CACHED=1 CACHE_LINES=8 LAYER_M=16 LAYER_N=16 LAYER_K=32 $(PY) sim/run_sim.py
 
 # The L2 level, measured rather than modelled. It is a CACHE and the design's
 # position is that neither level should be one (docs/cache.md) -- so this

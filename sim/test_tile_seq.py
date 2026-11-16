@@ -34,6 +34,7 @@ NN = int(os.environ.get("LAYER_N", "16"))
 K = int(os.environ.get("LAYER_K", "32"))
 R_SPLIT = int(os.environ.get("R_SPLIT", "1"))
 ORDER = int(os.environ.get("ORDER", "0"))
+CACHED = int(os.environ.get("CACHED", "0"))
 W_ACC = 32
 
 M_TILES = (M + S - 1) // S
@@ -57,6 +58,24 @@ def tile_of(index):
     if ORDER_RESOLVED == 1:
         return index // NTILES_N, index % NTILES_N
     return index % M_TILES, index // M_TILES
+
+
+def _chain(dut):
+    """The chain instance, whichever generate branch elaborated.
+
+    Cocotb resolves one attribute at a time -- `getattr(dut, "A.B")` returns the
+    generate scope `A`, not the child `B`, and then the attribute access on it
+    fails in a way that reads like a missing signal. So the path is walked.
+    """
+    for path in (("u_chain",), ("G_PLAIN", "u_chain"), ("G_CACHED", "u_chain")):
+        obj = dut
+        try:
+            for part in path:
+                obj = getattr(obj, part)
+            return obj
+        except AttributeError:
+            continue
+    raise AttributeError("no chain instance found under tile_seq")
 
 
 def pack(vals):
@@ -300,7 +319,10 @@ async def run_layer(dut, latency=1, gap=0):
         # advance. Reading it after a Timer(1ns) delay samples the NEXT cycle's
         # value and silently misses the first tile.
         await RisingEdge(dut.clk)
-        tile_finished = int(dut.u_chain.reduce_done.value) == 1
+        # The chain instance lives under a generate block now (CACHED selects
+        # it), so the path differs by configuration. Resolve it once rather
+        # than hardcoding one branch.
+        tile_finished = int(_chain(dut).reduce_done.value) == 1
         idx = int(dut.tiles_done.value)
         last = int(dut.layer_done.value) == 1
         await Timer(1, unit="ns")
@@ -444,6 +466,35 @@ async def test_a_reuse_across_a_row_of_tiles(dut):
         f"({total_a / max(unique_a,1):.2f}x redundancy); "
         f"B: {sum(mem.b_reqs.values())} for {ein} unique; "
         f"B base changes {len(mem.b_run)-1} times in {len(mem.b_run)} runs")
+
+
+@cocotb.test()
+async def test_a_layer_has_no_fused_reuse(dut):
+    """A fused A+B line is NEVER revisited within one layer.
+
+    Measured, and it corrects an earlier reading of `make cache` §4. The tile
+    walk visits each (mt, nt) exactly once, and a fused request is
+    (base_a, base_b, k). A is reused across nt and B across mt, but they are
+    never the same pair, so a cache whose line is the fused group gets zero hits
+    at any capacity.
+
+    Skipped when the cache is not in the path, because then there is nothing to
+    count.
+    """
+    if CACHED == 0:
+        dut._log.info("SKIP: CACHED=0, no cache in the path")
+        return
+    cocotb.start_soon(Clock(dut.clk, 10, unit="ns").start())
+    await reset_dut(dut)
+    _, _, tiles, _ = await run_layer(dut)
+
+    h, m = int(dut.l2_hits.value), int(dut.l2_misses.value)
+    assert h + m > 0, "no requests reached the cache"
+    assert h == 0, (
+        f"{h} fused hits within one layer, expected 0: every tile is a distinct "
+        f"(base_a, base_b) pair, so no fused group repeats")
+    dut._log.info(f"layer: {h} hits / {m} misses = {h/(h+m):.1%} "
+                  f"-- fused reuse within a layer is zero by construction")
 
 
 @cocotb.test()

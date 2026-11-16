@@ -64,7 +64,36 @@ The `LINES=8` row is the model's "below the working set → 0%" claim in RTL. It
 not an assertion about a number; it is the relationship, and it holds in both
 directions.
 
-## 5. What this does not establish
+## 5. The correction: one layer has ZERO fused reuse
+
+The 41% above is a **repeat of the same reduction**. Running a whole layer
+through the same cache (`tile_seq CACHED=1`, `LAYER_M=16 LAYER_N=16`) gives:
+
+| CACHE_LINES | layer cycles | hits | misses |
+|---|---|---|---|
+| 8 | 1313 | **0** | 256 |
+| 64 | 1313 | **0** | 256 |
+
+Zero hits at any capacity, and that is not a defect — it is arithmetic. A tile
+walk visits each `(mt, nt)` exactly once per layer, and a fused request is
+`(base_a, base_b, k)`. A is reused across `nt` and B across `mt`, but **they are
+never the same pair**:
+
+```
+n inner: 128 fused groups, 128 unique -> revisit rate 0.0%
+m inner: 128 fused groups, 128 unique -> revisit rate 0.0%
+```
+
+So `make cache` §4's 48.4% is a figure for reuse **across passes or layers**,
+not within one. This measurement does not refute the model — it sharpens it.
+The fused request shape does not merely cap reuse at `P(A)×P(B)`; within a
+single layer it yields **exactly zero**, because no fused group ever repeats.
+
+That also explains why the walk-order work (`docs/tile-seq.md`) buys nothing
+today: the ordering makes A's and B's repeats contiguous, but with a fused
+cache line those repeats are not cache hits at all.
+
+## 6. What this does not establish
 
 - **One reduction, not a layer.** `l2_chain` does a single reduction per
   `start`; the multi-tile reuse the walk order exists for is a `tile_seq`
@@ -76,7 +105,7 @@ directions.
   the reuse is real and convertible into cycles. Turning it into a scratchpad
   schedule — where the controller decides what is resident — remains the work.
 
-## 6. A harness trap worth recording
+## 7. Harness traps worth recording
 
 `all_done` is `&done`, and `done` is a **single-cycle pulse**. Reading it after
 a `Timer(1ns)` delay samples the following cycle and misses it, which presents

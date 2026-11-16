@@ -68,7 +68,7 @@ module l2_chain_cached #(
     output wire                          all_done,
 
     // ---- backing store: the only path to memory now ---------------------
-    output wire [15:0]                   mem_k,        // 0..N_KB*K_BLOCK
+    output wire [15:0]                   mem_addr,     // 0..N_KB*K_BLOCK
     output wire [23:0]                   mem_base_a,
     output wire [23:0]                   mem_base_b,
     output wire                          mem_req,
@@ -158,7 +158,7 @@ module l2_chain_cached #(
         .resp_a       (ch_a),
         .resp_b       (ch_b),
         .bk_req       (mem_req),
-        .bk_k         (mem_k[15:0]),
+        .bk_k         (mem_addr[15:0]),
         .bk_base_a    (mem_base_a),
         .bk_base_b    (mem_base_b),
         .bk_ready     (mem_ready),
