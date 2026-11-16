@@ -12,7 +12,7 @@ LPDDR5X at 512 GB/s / 128 GB.
 | Latency | ~100 ns loaded | ~50 ns (on-package) | 2× better |
 | Energy | 5.0 pJ/bit | 3.0 pJ/bit | 1.7× better |
 | PHY on die | 512-bit LPDDR, 22 mm² | 4 × 2048-bit, **5.6 mm²** | smaller |
-| Package | standard BGA | **2-reticle CoWoS** | much harder |
+| Package | standard BGA | **stitched CoWoS** | much harder |
 | DRAM cost | ~$512 | **~$23,040** | 45× |
 
 > **HBM4E is an extrapolated part**, not an announced one. See
@@ -80,7 +80,7 @@ change, not a parameter.
 | TDP (compute) | 173 W |
 | Silicon | $146 |
 | DRAM | **$23,040** |
-| Package | 2-reticle CoWoS (not in the figures above) |
+| Package | stitched CoWoS, ~$1,102–1,779/unit at 10k (§5c) |
 
 **Single-stream decode at batch 1: 910 tok/s, array-bound.** The 200 tok/s
 target is still met comfortably. But **8.2 TB/s buys nothing for one user until
@@ -145,29 +145,80 @@ It is a question about what a TDP *means* (worst case for the cooler, or a
 workload-weighted average), and it deserves its own decision rather than a
 quiet multiplier change.
 
-## 5b. The package fits one reticle — and that was hidden by a stale constant
+## 5b. The package is stitched — area said otherwise
 
 `hbm_at_our_capacity()` computed the interposer with HBM3e constants baked in:
-**24 GB per stack and 1.2 TB/s per stack**. At the 256 GB design point that
-gave 11 stacks, **1.95 reticles** and a stitched interposer.
+**24 GB per stack and 1.2 TB/s per stack**. Corrected to HBM4E's 64 GB and
+2.05 TB/s, the design point is 4 stacks and 8.2 TB/s, and its interposer is
+**805 mm² = 0.94 reticles**.
 
-The design point is 4 stacks of 64 GB. Density is the *free* lever — bandwidth
-comes from the 2048-bit interface, not from how many GB a stack holds
-(`docs/hbm4-capacity.md` §1) — so:
+**That looks like a single standard mask, and it is not.** A reticle is
+26 × 33 mm; the layout is a shape, not an area. Four 11 mm stacks plus a ~19 mm
+die span **62 mm in one row**, or 41 × 22 mm with stacks flanking the die.
+Neither fits.
 
-| | stacks | interposer | reticles | package |
-|---|---|---|---|---|
-| HBM3e constants | 11 | 1,669 mm² | **1.95** | stitched mask |
-| **HBM4E design point** | **4** | **805 mm²** | **0.94** | **one standard mask** |
+| | area | layout | fits one? |
+|---|---|---|---|
+| design point, 4 stacks | 0.94 reticles | 62 × 11 mm | **no** |
+| HBM3e, 6 stacks | 1.24 reticles | 41 × 22 mm | **no** |
 
-That is not a 2× cost difference in the interposer; it is the difference
-between a **normal CoWoS order and a custom stitching program**, with the
-reticle-seam yield penalty that comes with the latter.
+So the package class is unchanged from the HBM3e configuration: **stitched**.
 
-Two stale constants, one masked the other: the density was wrong (24 → 64 GB)
-and the per-stack rate was wrong (1.2 → 2.05 TB/s). Using the 3e rate with a
-4e stack count would have reported 4.8 TB/s for a part the rest of the project
-models at 8.2.
+### This error has now been made twice
+
+`docs/soc-hbm.md` §2 records it verbatim: *"An earlier version of this analysis
+summed footprints and reported '1.2 [reticles]'"* — an area answer to a
+geometry question. I repeated it, and this time it reached a commit claiming
+"one standard mask".
+
+The fix is `floorplan_fits_one_reticle()`, which checks the two arrangements
+that are actually used against both reticle orientations, and **reports at
+least 2 reticles whenever the shape does not fit** — because the area ratio
+(63/26 × 11/33 = 0.8) would otherwise report "1".
+
+**The real constraint is die perimeter, not interposer area.** Every HBM stack
+needs its own 2048-bit PHY site on the die edge; that is what four stacks
+cannot fit into one reticle's width. `docs/hbm4-capacity.md` §1 already says
+this ("the binding constraint is not interposer area, it is die perimeter") —
+and the model still computed area.
+
+### What it costs
+
+Passing only the area figure made a stitched interposer look single-mask:
+
+| | interposer/unit | yields |
+|---|---|---|
+| area only (wrong) | $271 | 70%, one mask exposure |
+| **shape-aware** | **$754** | 42%, stitched |
+
+## 5c. The full BOM: HBM is 96% of it
+
+The one number that decides whether this design point is a product:
+
+| item | @1k units | @10k units |
+|---|---|---|
+| silicon (logic die) | $136 | $136 |
+| **HBM4E 4 stacks** | **$23,040** | **$23,040** |
+| CoWoS package (stitched) | $4,702–5,379 | $1,102–1,779 |
+| **total** | **≈$27,900** | **$24,278–24,955** |
+
+**HBM is 96% of the BOM.** Everything this project has spent its effort on —
+the array shape, the GEMV split, the L2 port, the tile walk — moves the other
+3.5%.
+
+Packaging is the second term and it is **NRE-dominated below 10k units**: the
+interposer itself is ~$270, while ~$4M of mask and qualification work amortises
+over volume. At 1k units that NRE is $4,000/unit; at 10k it is $400.
+
+> **Confidence: industry range, no supplier quote.** This project has no
+> supplier, so these are ranges good enough to show *which term dominates*, not
+> good enough to price a product. The interposer yield (55%), bond yield
+> (99.5%^5 components) and assembly cost ($120) are representative figures, not
+> measurements.
+
+The conclusion is uncomfortable and worth stating plainly: **memory pricing is
+the product's cost structure.** A 20% swing in HBM price moves the BOM more
+than every architectural decision in this repository combined.
 
 ## 6. What this means for the next piece of work
 

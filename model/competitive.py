@@ -209,15 +209,68 @@ def hbm_at_our_capacity(dram_gb: float = 128.0,
     # Footprints sum: pessimistic because stacks flank the die and their
     # keep-outs can overlap in the corners.
     total_mm2 = stack_mm2 + die
-    reticles = total_mm2 / RETICLE_MM2
+    # AREA IS NOT THE BINDING CONSTRAINT -- WIDTH IS. Computing reticles from
+    # area alone says a 805 mm2 layout fits one 858 mm2 reticle, but a reticle
+    # is 26 x 33 mm and the layout has a SHAPE. Four 11 mm stacks plus an
+    # ~19 mm die needs either 63 mm in a row or 41 mm in a square: neither fits
+    # 33 mm. docs/soc-hbm.md §2 already recorded this exact error ("an earlier
+    # version summed footprints and reported 1.2..."), and it was repeated here.
+    #
+    # So the reticle count is a FLOOR from area, and the floorplan decides the
+    # rest. Reported both ways rather than pretending one number is the answer.
+    reticles_by_area = total_mm2 / RETICLE_MM2
     dram_usd = dram_gb * sum(HBM_USD_PER_GB) / 2
     return {
         "label": label, "gb_per_stack": gb_per_stack,
         "stacks": stacks, "capacity_gb": stacks * gb_per_stack,
         "tb_s": tbs, "stack_mm2": stack_mm2, "interposer_mm2": total_mm2,
-        "reticles": reticles, "dram_usd": dram_usd,
-        "viable": reticles <= 3.0,
+        "reticles_by_area": reticles_by_area,
+        "reticles": reticles_by_area,
+        "dram_usd": dram_usd,
+        # Area-only viability. The floorplan check is separate and stricter --
+        # see `floorplan_fits_one_reticle`.
+        "viable_by_area": reticles_by_area <= 3.0,
     }
+
+
+RETICLE_W_MM = 26.0
+RETICLE_H_MM = 33.0
+
+
+def floorplan_fits_one_reticle(n_stacks: int, stack_side_mm: float,
+                               die_side_mm: float) -> Dict[str, object]:
+    """Can the die plus its stacks fit the SHAPE of one reticle?
+
+    Area is not enough. A reticle is 26 x 33 mm, and a component that fits the
+    area can still be 63 mm long. This checks the two arrangements that are
+    actually used -- one row, and stacks flanking the die in a column -- against
+    both orientations.
+
+    The point is to stop the area figure being quoted as a package class.
+    `docs/soc-hbm.md` §2 records that an earlier version of this analysis
+    summed footprints and concluded "1.2 reticles", which is an area answer to
+    a geometry question.
+    """
+    best = None
+    for label, w, h in (
+            ("one row", n_stacks * stack_side_mm + die_side_mm, stack_side_mm),
+            ("flank column", 2 * stack_side_mm + die_side_mm,
+             2 * stack_side_mm),
+            ("square", max(2 * stack_side_mm, die_side_mm),
+             2 * stack_side_mm + die_side_mm),
+    ):
+        # Either orientation of the reticle.
+        fits = ((w <= RETICLE_W_MM and h <= RETICLE_H_MM) or
+                (w <= RETICLE_H_MM and h <= RETICLE_W_MM))
+        # A layout that does not fit one reticle needs AT LEAST two, however
+        # small its area-derived ratio is: at 63 x 11 mm the area ratio is 0.8
+        # but both dimensions are wrong, so it still needs stitching.
+        rows = (w / RETICLE_W_MM) * (h / RETICLE_H_MM)
+        entry = {"layout": label, "w_mm": w, "h_mm": h, "fits_one": fits,
+                 "reticles_by_shape": 1.0 if fits else max(2.0, rows)}
+        if best is None or entry["reticles_by_shape"] < best["reticles_by_shape"]:
+            best = entry
+    return best
 
 
 def main() -> int:

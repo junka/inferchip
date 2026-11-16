@@ -86,10 +86,18 @@ def test_128gb_of_hbm_needs_only_six_stacks():
 
 
 def test_128gb_of_hbm_is_viable_on_a_real_interposer():
-    """1-2 reticles, which B200-class parts already build."""
+    """Area-wise it fits in ~2 reticles -- which B200-class parts already build.
+
+    Note what this does NOT say: `viable_by_area` is an area check, and an
+    area check is not a package-class answer. Six 11 mm stacks plus a die span
+    more than one reticle's WIDTH, so the part is stitched even though its
+    area fits -- see `floorplan_fits_one_reticle` and docs/hbm4-design-point.md
+    section 1c. The assertion below is deliberately about area only, and named
+    that way, because the previous name (`viable`) implied more than it checked.
+    """
     h = hbm_at_our_capacity()
-    assert h["viable"]
-    assert h["reticles"] <= 2.0
+    assert h["viable_by_area"]
+    assert h["reticles_by_area"] <= 2.0
 
 
 def test_hbm_at_128gb_is_14x_the_lpddr_bandwidth():

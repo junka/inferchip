@@ -155,3 +155,66 @@ def test_design_point_package_fits_one_reticle():
     # would pass for the wrong reason.
     old = hbm_at_our_capacity(HBM4E["capacity_gb"], 24.0, "HBM3e", 1.2)
     assert old["stacks"] == 11 and old["reticles"] > 1.5
+
+
+def test_package_cost_shows_which_term_dominates():
+    """HBM is ~96% of the BOM; packaging is second and NRE-bound at low volume.
+
+    The package cost is a RANGE with named assumptions, not a quote -- this
+    project has no supplier. What it can establish is the shape: the interposer
+    itself is a few hundred dollars, while mask and qualification NRE is
+    millions and amortises over volume.
+    """
+    from model.hbm4_design_point import package_cost
+    # Positional arguments shifted when `reticles_by_shape` was inserted;
+    # name them so a future signature change fails loudly instead.
+    low_vol = package_cost(805.0, reticles_by_area=0.94,
+                           reticles_by_shape=2.0, volume_units=1_000)
+    high_vol = package_cost(805.0, reticles_by_area=0.94,
+                            reticles_by_shape=2.0, volume_units=10_000)
+    # NRE per unit falls 10x when volume does.
+    assert low_vol["nre_per_unit"] == pytest.approx(
+        high_vol["nre_per_unit"] * 10, rel=1e-9)
+    # The interposer is small money compared with the NRE at these volumes.
+    assert high_vol["interposer_usd"] < 1_000
+    assert high_vol["nre_usd"] > 1e6
+    # And the range must be a range, not a point pretending to be one.
+    assert high_vol["per_unit_high_usd"] > high_vol["per_unit_low_usd"]
+    assert "no supplier" in high_vol["confidence"]
+
+
+def test_package_cost_uses_the_shape_not_the_area():
+    """A stitched interposer must cost more than a single-mask one.
+
+    The area figure (0.94 reticles) says a single mask would do; the floorplan
+    says the layout spans 62 mm and needs stitching. Passing only the area to
+    `package_cost` made a stitched part look single-mask and understated it:
+    the interposer was $271 rather than $754.
+    """
+    from model.hbm4_design_point import package_cost
+    single = package_cost(805.0, 0.94, 1.0, 10_000)
+    stitched = package_cost(805.0, 0.94, 2.0, 10_000)
+    assert single["stitched"] is False
+    assert stitched["stitched"] is True
+    assert stitched["interposer_usd"] > single["interposer_usd"] * 2, (
+        "a stitched interposer halves the units per wafer AND loses yield; "
+        "it must be far more expensive per unit")
+    assert stitched["per_unit_high_usd"] > single["per_unit_high_usd"]
+
+
+def test_the_design_point_is_stitched_even_though_its_area_fits():
+    """The distinction this whole line of work turns on.
+
+    4 stacks of 64 GB occupy 805 mm2 = 0.94 reticles by area, which LOOKS like
+    a single standard mask. The layout is 62 mm wide against a 26 x 33 mm
+    reticle, so it is stitched. Area answers are not package-class answers.
+    """
+    import math
+
+    from model.competitive import floorplan_fits_one_reticle
+    from model.area_power import ChipConfig, area_estimate
+    cfg = ChipConfig(memory="hbm", bw_gbs=8200.0, hbm_stacks=4, dram_gb=256.0)
+    die_side = math.sqrt(area_estimate(cfg).die_mm2)
+    fp = floorplan_fits_one_reticle(4, 11.0, die_side)
+    assert fp["fits_one"] is False
+    assert fp["reticles_by_shape"] >= 2.0

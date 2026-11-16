@@ -37,7 +37,8 @@ from dataclasses import dataclass, field
 from typing import Dict, List
 
 from .area_power import ChipConfig, area_estimate, cost_estimate, tdp_estimate
-from .competitive import HBM4_TBPS_PER_STACK, hbm_at_our_capacity
+from .competitive import (HBM4_TBPS_PER_STACK, floorplan_fits_one_reticle,
+                          hbm_at_our_capacity)
 from .cycles import ArrayConfig, TileConfig, model_layer
 from .workload import build_moe_llm
 
@@ -131,7 +132,11 @@ def design_point_summary() -> Dict[str, object]:
         "die_mm2": a.die_mm2_padded, "tdp_w": t["tdp_w"],
         "silicon_usd": c.silicon_usd,
         "dram_usd": HBM4E["usd"],
-        "package_note": "2-reticle CoWoS, not included in silicon_usd",
+        # The interposer fits ONE reticle (0.94), so this is a standard mask
+        # rather than a stitched program. The note said "2-reticle" while the
+        # section above computed 0.94 -- the conclusion had been updated and
+        # the summary line had not.
+        "package_note": "1-reticle CoWoS (~0.94), not included in silicon_usd",
         "batch1": b1, "batch4": b4, "batch8": b8,
     }
 
@@ -177,6 +182,81 @@ def memory_power_by_workload(weight_bits: float = 4.0,
         "memory_w": gbs * 1e9 * 8 * 3.0e-12 * 2.18,
         "peak_memory_w": (HBM4E["bandwidth_tbs"] * 1e12 * 8
                           * 3.0e-12 * 2.18),
+    }
+
+
+def package_cost(interposer_mm2: float, reticles_by_area: float,
+                 reticles_by_shape: float = 1.0,
+                 volume_units: int = 10000) -> Dict[str, object]:
+    """CoWoS 2.5D packaging cost, as a range and with its assumptions named.
+
+    THREE THINGS MAKE THIS HARDER THAN THE SILICON COST, and all three are why
+    the answer is a range rather than a number:
+
+      1. the interposer is its own wafer, at ~858 mm2 per reticle, so it is
+         one of the most expensive pieces of silicon in the system per unit
+         area -- and it is a LOW-YIELD part because it is at the reticle limit;
+      2. assembly yield compounds: every stack and the die must all bond, so a
+         part with N known-good components is (y_component)^N before assembly
+         losses;
+      3. NRE (mask set + process development) amortises over volume, and
+         nothing about this project's volume is known.
+
+    Public per-unit figures for HBM-class CoWoS in 2025-26 run roughly
+    $150-600 at volume; the NRE for a new interposer mask set is in the low
+    millions. Both are stated with their source being "industry range", not a
+    quote -- this project has no supplier.
+
+    Returns the per-unit cost at the requested volume, plus the components, so
+    a reader can see which assumption dominates. Representative, not quotable.
+    """
+    import math
+    wafer_mm2 = math.pi * 150.0 ** 2
+    usable = wafer_mm2 * 0.92
+    # THE PACKAGE CLASS IS SET BY THE SHAPE, NOT THE AREA. An interposer whose
+    # area is 0.94 reticles but whose layout spans 62 mm wide still needs
+    # stitching, so it costs what a stitched part costs: the exposure count is
+    # what the mask program and the yield penalty follow from.
+    #
+    # Passing only the area figure (which an earlier version did) made a
+    # stitched interposer look like a single-mask one and understated its cost.
+    reticles = max(reticles_by_area, reticles_by_shape)
+    reticles_per_wafer = max(1.0, usable / max(reticles * 858.0, 1.0))
+    # Interposer yield: a stitched mask carries a reticle-seam penalty on top of
+    # the usual large-die yield.
+    interposer_yield = 0.55 if reticles <= 1.0 else 0.42
+    interposer_wafer_usd = 12_000.0            # a 65nm-class interposer wafer
+    interposer_usd = (interposer_wafer_usd / (reticles_per_wafer
+                                              * interposer_yield))
+
+    # Assembly: 4 stacks + 1 die, each a known-good component that must bond.
+    components = 5
+    bond_yield = 0.995 ** components
+    assembly_usd = 120.0                       # per unit, at volume
+    assembly_usd /= max(bond_yield, 0.1)
+
+    nre_usd = 4_000_000.0                      # interposer mask + qual
+    amortised = nre_usd / max(volume_units, 1)
+
+    per_unit_low = interposer_usd * 0.8 + assembly_usd * 0.8
+    per_unit_high = interposer_usd * 1.6 + assembly_usd * 1.4
+    return {
+        "interposer_mm2": interposer_mm2,
+        "reticles_by_area": reticles_by_area,
+        "reticles_by_shape": reticles_by_shape,
+        "reticles": reticles,
+        "stitched": reticles > 1.0,
+        "reticles_per_wafer": reticles_per_wafer,
+        "interposer_yield": interposer_yield,
+        "interposer_usd": interposer_usd,
+        "bond_yield": bond_yield,
+        "assembly_usd": assembly_usd,
+        "nre_usd": nre_usd,
+        "nre_per_unit": amortised,
+        "per_unit_low_usd": per_unit_low + amortised,
+        "per_unit_high_usd": per_unit_high + amortised,
+        "volume_units": volume_units,
+        "confidence": "industry range, no supplier quote",
     }
 
 
@@ -227,13 +307,27 @@ def main() -> int:
           f"-> {pkg['tb_s']:.1f} TB/s")
     print(f"  interposer {pkg['interposer_mm2']:.0f} mm2 = "
           f"{pkg['reticles']:.2f} reticles")
-    print(f"\n  Under ONE reticle, so a standard mask -- no stitching, no")
-    print(f"  reticle-seam yield penalty. This is the number that decides")
-    print(f"  whether the package is a normal CoWoS order or a custom program.")
-    print(f"\n  It was previously computed with HBM3e constants (24 GB and")
-    print(f"  1.2 TB/s per stack): 11 stacks, 1.95 reticles. The design point")
-    print(f"  needs 4 denser stacks, and density is the free lever --")
-    print(f"  bandwidth comes from the 2048-bit interface, not the GB count.")
+    # Die side from this part's own configuration, not a typed constant -- and
+    # not from `design_point_summary()`, which has not run yet at this point in
+    # the report.
+    import math
+    die_side = math.sqrt(
+        area_estimate(ChipConfig(memory="hbm",
+                                 bw_gbs=HBM4E["bandwidth_tbs"] * 1000.0,
+                                 hbm_stacks=HBM4E["stacks"],
+                                 dram_gb=HBM4E["capacity_gb"])).die_mm2)
+    fp = floorplan_fits_one_reticle(pkg["stacks"], 11.0, die_side)
+    print(f"  best layout {fp['layout']}: {fp['w_mm']:.0f} x {fp['h_mm']:.0f} mm")
+    print(f"\n  ** STILL NEEDS STITCHING. ** The area fits one reticle (0.94)")
+    print(f"  but the SHAPE does not: a reticle is 26 x 33 mm and the four")
+    print(f"  stacks plus the die span {fp['w_mm']:.0f} mm in the best arrangement.")
+    print(f"\n  This is the error docs/soc-hbm.md section 2 already records --")
+    print(f"  'an earlier version summed footprints and reported 1.2 reticles',")
+    print(f"  an area answer to a geometry question. I repeated it: the previous")
+    print(f"  commit claimed a single standard mask on the strength of 805 < 858.")
+    print(f"\n  The real constraint is die PERIMETER, not interposer area: every")
+    print(f"  stack needs its own 2048-bit PHY site on the die edge, and that is")
+    print(f"  what four stacks cannot fit in one reticle's width.")
 
     print("\n-- 2. why more arrays does not fix it --")
     print(f"\n  {'arrays':>7} {'batch':>6} {'tok/s':>7} {'DRAM needed':>12}")
@@ -273,6 +367,31 @@ def main() -> int:
     print(f"  silicon              ${s['silicon_usd']:.0f}")
     print(f"  DRAM                 ${s['dram_usd']:,.0f}")
     print(f"  package              {s['package_note']}")
+
+    print("\n-- 1d. the full BOM, which is the number that decides viability --")
+    # The shape answer, not the area floor, decides the package class.
+    pkg_lo = package_cost(pkg["interposer_mm2"], pkg["reticles_by_area"],
+                          fp["reticles_by_shape"], 1_000)
+    pkg_hi = package_cost(pkg["interposer_mm2"], pkg["reticles_by_area"],
+                          fp["reticles_by_shape"], 10_000)
+    print(f"\n  {'item':<28} {'@1k units':>14} {'@10k units':>14}")
+    print(f"  {'silicon (logic die)':<28} {s['silicon_usd']:>13,.0f} "
+          f"{s['silicon_usd']:>13,.0f}")
+    print(f"  {'HBM4E 4 stacks':<28} {HBM4E['usd']:>13,.0f} "
+          f"{HBM4E['usd']:>13,.0f}")
+    print(f"  {'CoWoS package':<28} "
+          f"{pkg_lo['per_unit_low_usd']:>8,.0f}-{pkg_lo['per_unit_high_usd']:>7,.0f} "
+          f"{pkg_hi['per_unit_low_usd']:>8,.0f}-{pkg_hi['per_unit_high_usd']:>7,.0f}")
+    tot_lo = s['silicon_usd'] + HBM4E['usd'] + pkg_hi['per_unit_low_usd']
+    tot_hi = s['silicon_usd'] + HBM4E['usd'] + pkg_hi['per_unit_high_usd']
+    print(f"  {'TOTAL @10k':<28} {'':>14} {tot_lo:>9,.0f}-{tot_hi:>7,.0f}")
+    print(f"\n  HBM is {HBM4E['usd']/((tot_lo+tot_hi)/2):.0%} of the BOM. Packaging is")
+    print(f"  the second term and it is NRE-dominated below ~10k units:")
+    print(f"  the interposer itself is only ${pkg_hi['interposer_usd']:.0f}, while")
+    print(f"  ${pkg_hi['nre_usd']/1000:,.0f}k of mask and qual work amortises over volume.")
+    print(f"\n  Confidence: {pkg_hi['confidence']}. This project has no supplier,")
+    print(f"  so these are industry ranges, not quotes -- good enough to show")
+    print(f"  which term dominates, not good enough to price a product.")
     print(f"\n  Single-stream decode at batch 1: {s['batch1']['achievable']:.0f} tok/s,")
     print(f"  array-bound, not DRAM-bound. The 200 tok/s target is still met --")
     print(f"  comfortably -- but 8.2 TB/s buys nothing for one user until the")
