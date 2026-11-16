@@ -36,7 +36,8 @@ def main() -> int:
                str(ROOT / "rtl/array_layer.sv"), str(ROOT / "rtl/acc_drain.sv"),
                str(ROOT / "rtl/sram_port.sv"),
                str(ROOT / "rtl/gemv_reduce.sv"),
-               str(ROOT / "rtl/a_broadcast.sv")]
+               str(ROOT / "rtl/a_broadcast.sv"),
+               str(ROOT / "rtl/multi_array.sv")]
     top = os.environ.get("TOP", "sys_array")
     kblock = int(os.environ.get("K_BLOCK", "16"))
     build_dir = ROOT / "sim" / "build" / f"{top}_s{side}"
@@ -45,8 +46,11 @@ def main() -> int:
     runner = get_runner(sim)
     params = {"S": side}
     if top not in ("tile_sram", "a_broadcast"):
+        # multi_array needs W_ACC and K_BLOCK
+        pass
+    if top not in ("tile_sram", "a_broadcast"):
         params["W_ACC"] = 32
-    if top in ("array_tile", "array_layer", "tile_sram"):
+    if top in ("array_tile", "array_layer", "tile_sram", "multi_array"):
         params["K_BLOCK"] = kblock
     if top == "array_layer":
         params["N_KB"] = int(os.environ.get("N_KB", "3"))
@@ -60,6 +64,11 @@ def main() -> int:
     if top == "tile_sram":
         params["R_SPLIT"] = int(os.environ.get("R_SPLIT", "1"))
     if top in ("tile_sram", "array_layer"):
+        params["LD_WAYS"] = int(os.environ.get("LD_WAYS", "1"))
+    if top == "multi_array":
+        params["N_KB"] = int(os.environ.get("N_KB", "2"))
+        params["N"] = int(os.environ.get("N_ARR", "2"))
+        params["R_SPLIT"] = int(os.environ.get("R_SPLIT", "1"))
         params["LD_WAYS"] = int(os.environ.get("LD_WAYS", "1"))
     if top == "a_broadcast":
         params["N"] = int(os.environ.get("N_ARR", "4"))
@@ -80,7 +89,8 @@ def main() -> int:
                              "tile_sram": "test_sram_port",
                              "array_layer": "test_array_layer",
                              "gemv_reduce": "test_gemv_reduce",
-                             "a_broadcast": "test_a_broadcast"}.get(
+                             "a_broadcast": "test_a_broadcast",
+                             "multi_array": "test_multi_array"}.get(
                                  top, "test_sys_array"))
     # cocotb only turns failures into a non-zero exit under pytest; here the
     # runner returns normally even when a testcase failed, so a bare

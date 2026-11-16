@@ -84,3 +84,62 @@ quantified, and the integration is the next piece of work.
 With steps 1 and 2 in place the memory ceiling moves from 1,063 to 1,630 tok/s,
 which puts the **array** — at 1,882 — back on top as the binding constraint for
 the first time.
+
+## 6. Where the broadcast actually lives: `multi_array` (2026-11-12)
+
+`a_broadcast.sv` is the general N-way fanout with an explicit ready AND-tree.
+The first real multi-array assembly does **not** instantiate it, and that is a
+deliberate simplification worth being explicit about.
+
+### The two shapes of the same idea
+
+| | `a_broadcast.sv` | `multi_array` |
+|---|---|---|
+| use case | arrays may slip | arrays advance together |
+| lockstep | enforced by a ready AND-tree | a property of identical control |
+| fanout | wires + arbitration logic | wires only |
+
+`multi_array` starts every array from one `start`, with identical parameters
+and identical control, so they cannot diverge — the fanout is a wire and the
+AND-tree has nothing to arbitrate. `a_broadcast.sv` remains the right block for
+a design where arrays can slip (different K, different k_blocks, or an
+interconnect that stalls one of them).
+
+Being clear about which case applies is cheaper than building the general one
+and hoping the simple case still works.
+
+### What the assembly guarantees
+
+```
+A[k]   one vector, fanned out to every array   -> 1 fetch
+B_j[k] array j's own weight columns            -> 1 fetch per array
+```
+
+Three tests per configuration:
+
+1. each array uses its **own** weights against the shared activations
+2. every array finishes on the **same cycle** (`all_done` is the AND of `done`)
+3. all-ones reaches `K` in **every** array, which is only possible if the
+   shared `A` actually arrived
+
+A `lockstep_error` flag latches if any array reports done while another has
+not. That is a design error rather than a runtime condition, so it latches
+instead of being retried.
+
+Verified at N=2/4, S=4/8, R_SPLIT=1/2.
+
+### Two testbench bugs worth recording
+
+Both produced **green tests that checked nothing**, which is worse than a
+failure:
+
+- the drain check **returned early** when a row looked empty, so it passed
+  without asserting. Now every array must produce a row.
+- the sampler did not gate on `drain_valid`, so in GEMV mode it read an
+  intermediate cycle and got `K/R` instead of `K`. That looked exactly like a
+  reduction bug and cost a detour — the fix was in the harness, and
+  `multi_array` now exports `drain_valid` precisely so a caller cannot make
+  that mistake.
+
+The general lesson from this project's recurring pattern: **a right-shaped but
+wrong-valued result points at the harness first.**

@@ -1,7 +1,7 @@
 PY ?= python3
 PYTEST ?= $(PY) -m pytest
 
-.PHONY: help budget area power cycles cycles-check edge-check sram-check timing sram-audit cache chain devmem capacity tps compete soc ladder hbm4 buy dp prefill gemv tma next synth synth-sky130 sim sim-tile sim-layer sim-reduce sim-gemv sim-gemv-e2e sim-ldways sim-abroadcast sim-vl sim-vl-128 sim-all json test lint clean
+.PHONY: help budget area power cycles cycles-check edge-check sram-check timing sram-audit cache chain devmem capacity tps compete soc ladder hbm4 buy dp prefill gemv tma next synth synth-sky130 sim sim-tile sim-layer sim-reduce sim-gemv sim-gemv-e2e sim-ldways sim-abroadcast sim-multi sim-vl sim-vl-128 sim-all json test lint clean
 
 help:
 	@echo "infchip — stage 0 (model + spec)"
@@ -40,6 +40,7 @@ help:
 	@echo "  make sim-gemv-e2e  GEMV through array_layer (one output row)"
 	@echo "  make sim-ldways  multi-index load port (LD_WAYS=1/2/4)"
 	@echo "  make sim-abroadcast  A fanout: one fetch, N consumers, lockstep"
+	@echo "  make sim-multi  N arrays: shared A, per-array B, lockstep"
 	@echo "  make gemv-b3  S=128 GEMV on b3 (needs 62 GB to verilate)"
 	@echo "  make sim-vl   Verilator C++ bench (S=8, scales to 128)"
 	@echo "  make sim-all  all RTL testbenches"
@@ -100,6 +101,13 @@ sim-abroadcast:
 	TOP=a_broadcast TEST_MODULE=test_a_broadcast N_ARR=4 ARRAY_S=4 $(PY) sim/run_sim.py
 	TOP=a_broadcast TEST_MODULE=test_a_broadcast N_ARR=8 ARRAY_S=4 $(PY) sim/run_sim.py
 	TOP=a_broadcast TEST_MODULE=test_a_broadcast N_ARR=4 ARRAY_S=8 LD_WAYS=2 $(PY) sim/run_sim.py
+
+# The first multi-array assembly: arrays split N, share one A stream.
+sim-multi:
+	TOP=multi_array TEST_MODULE=test_multi_array ARRAY_S=4 N_ARR=2 K_BLOCK=16 N_KB=2 $(PY) sim/run_sim.py
+	TOP=multi_array TEST_MODULE=test_multi_array ARRAY_S=4 N_ARR=4 K_BLOCK=16 N_KB=2 $(PY) sim/run_sim.py
+	TOP=multi_array TEST_MODULE=test_multi_array ARRAY_S=8 N_ARR=2 K_BLOCK=16 N_KB=2 $(PY) sim/run_sim.py
+	TOP=multi_array TEST_MODULE=test_multi_array ARRAY_S=8 N_ARR=2 R_SPLIT=2 K_BLOCK=16 N_KB=2 $(PY) sim/run_sim.py
 
 gemv-b3:
 	sh sim/run_gemv_on_b3.sh
