@@ -22,9 +22,13 @@ into:
 Correcting a baseline error found while building this: `cycles.py` reads
 `ArrayConfig.chip_dram_gbs`, which was still 256 GB/s after the design point
 moved to 8.2 TB/s. Every decode figure in this project was therefore computed
-against the old interface. At 8.2 TB/s the baseline is 958 tok/s, not 974 --
-the compute-only number, which happens to include a DRAM term that was binding
-before and is not now.
+against the old interface. At 8.2 TB/s the baseline was 958 tok/s against a
+compute-only 974 -- the difference being a DRAM term that was binding before
+and is not now.
+
+Since then the per-tile first-block fill has been measured in RTL and added to
+the model, which lowers the compute-only baseline by 6.6% (974 -> 910). Compare
+against whatever `model.gemv` prints rather than to either historical number.
 
 Run:  python3 -m model.gemv
 """
@@ -107,11 +111,28 @@ def baseline_cycles_per_token(n_arrays: int = 28, side: int = 128,
 
 
 def gemv_cycles_per_token(rows: int = 4, n_arrays: int = 28,
-                          side: int = 128) -> float:
+                          side: int = 128,
+                          k_block: int = 256, load_ways: int = 1) -> float:
     """Cycles for one token with K split across `rows` rows.
 
-    K is streamed once rather than in k-blocks, so the per-tile fill is paid a
-    single time, and the partial sums are reduced in log2(rows) steps.
+    K is streamed rather than drained per k-block, so the systolic fill is paid
+    once per tile, and the partial sums are reduced in log2(rows) steps.
+
+    THE FIRST-BLOCK FILL, and why this function now takes k_block
+    The array cannot begin until k-block 0 has landed, and that fill is fully
+    exposed at the start of every tile -- measured in RTL (`make sim-tiles`)
+    and 6.6% of decode compute. This function used to omit it, which made the
+    decode ceiling 974 tok/s; with it the number is 910.
+
+    It is written as `k_block / load_ways / rows` rather than `k_block` because
+    a K-split of R rows loads R contiguous chunks in parallel, so the *first*
+    chunk to complete is what unblocks each segment: the fill is divided by the
+    split just as the stream is. Whether the hardware actually achieves that
+    depends on the loader issuing all R chunks concurrently, which it does --
+    `tile_sram` reads segment j at `addr_idx + j*SEG` on the same cycle.
+
+    Keeping this in ONE place matters: `next_step.py` and `hbm4_design_point.py`
+    both derive an array ceiling, and before this they used different formulas.
     """
     layers, _ = _decode_layers()
     total = 0.0
@@ -119,7 +140,9 @@ def gemv_cycles_per_token(rows: int = 4, n_arrays: int = 28,
         n_local = math.ceil(l.n / n_arrays)
         n_tiles = math.ceil(n_local / side)
         reduce_steps = math.log2(rows) if rows > 1 else 0.0
-        total += n_tiles * (l.k / rows + reduce_steps + (2 * side - 1))
+        first_fill = (k_block / max(1, load_ways)) / rows
+        total += n_tiles * (l.k / rows + reduce_steps + first_fill
+                            + (2 * side - 1))
     return total
 
 

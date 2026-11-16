@@ -191,16 +191,26 @@ def main() -> int:
     print("What to build next")
     print("=" * 80)
 
-    print("\n-- 1. the design is BALANCED, which is why nothing moves --")
+    arr1 = F_HZ / gemv_cycles_per_token(1)
+    arr2 = F_HZ / gemv_cycles_per_token(2)
+    print("\n-- 1. three constraints, all in the same place --")
     print(f"\n  {'constraint':<22} {'tok/s':>8}")
-    print(f"  {'array (R=1 today)':<22} {F_HZ / gemv_cycles_per_token(1):>8.0f}")
-    print(f"  {'array (R=2, if fed)':<22} {F_HZ / gemv_cycles_per_token(2):>8.0f}")
+    print(f"  {'array (R=1 today)':<22} {arr1:>8.0f}")
+    print(f"  {'array (R=2, if fed)':<22} {arr2:>8.0f}")
     print(f"  {'loader (1 index/cyc)':<22} {base['load_ceiling']:>8.0f}")
     print(f"  {'DRAM (int8, no mc)':<22} {base['dram_ceiling']:>8.0f}")
-    print(f"\n  All four land within 8% of each other. Fixing any ONE")
-    print(f"  of them moves the answer by almost nothing -- the other two are")
-    print(f"  already at the same height. That is the real answer to 'what")
-    print(f"  next': they have to move together.")
+
+    # Written from the numbers, not from memory. The prose here used to state
+    # "within 8%" as fact; when the array model gained the per-tile first-block
+    # fill the spread became 16% and the sentence was silently wrong.
+    lo, hi = arr1, max(base["load_ceiling"], base["dram_ceiling"])
+    spread = hi / lo
+    nxt = "the loader" if base["load_ceiling"] < base["dram_ceiling"] else "DRAM"
+    nxt_tps = min(base["load_ceiling"], base["dram_ceiling"])
+    print(f"\n  The array is the lowest at {arr1:.0f} tok/s; the other two reach")
+    print(f"  {hi:.0f}, a spread of {spread:.2f}x. Fixing the array alone hands the")
+    print(f"  crown to {nxt} at {nxt_tps:.0f} -- real progress, but still far")
+    print(f"  short of the R=2 array ceiling of {arr2:.0f}.")
 
     print("\n-- 2. the configurations, same measure --")
     print(f"\n  All rows use the R=2 split (the array number is its ceiling).")
@@ -219,11 +229,22 @@ def main() -> int:
         print(f"  {name:<26} {r['array_ceiling']:>7.0f} {r['load_ceiling']:>7.0f} "
               f"{r['dram_ceiling']:>7.0f} {r['result']:>7.0f} {r['bound_by']:>7}")
 
+    # Figures in this section are COMPUTED, not typed. They were once literals
+    # and drifted silently when the array model gained the per-tile first-block
+    # fill: the prose still claimed the array was 1,010 when it had become 941.
+    b_narrow = balanced_at(8, False, 1, rows=2)
+    b_mc = balanced_at(8, True, 1, rows=2)
+    b_both = balanced_at(8, True, 2, rows=2)
+    b_4mc = balanced_at(4, True, 1, rows=2)
     print("\n-- 3. what that says --")
-    print(f"\n  * Widening the port alone: no change (DRAM is already at 1,063).")
-    print(f"  * Multicast alone: 1,090 -- the loader takes over.")
-    print(f"  * Port + multicast: 1,630 -- DRAM still binds.")
-    print(f"  * 4-bit + multicast, NO port change: **1,882, array-bound.**")
+    print(f"\n  * Widening the port alone: no change (DRAM is already at "
+          f"{b_narrow['dram_ceiling']:.0f}).")
+    print(f"  * Multicast alone: {b_mc['result']:.0f} -- the "
+          f"{b_mc['bound_by']} takes over.")
+    print(f"  * Port + multicast: {b_both['result']:.0f} -- "
+          f"{b_both['bound_by']} still binds.")
+    print(f"  * 4-bit + multicast, NO port change: "
+          f"**{b_4mc['result']:.0f}, {b_4mc['bound_by']}-bound.**")
     print(f"\n  The last row is the interesting one. 4-bit packing doubles the")
     print(f"  k-indices a port cycle covers (S bytes = 2S nibbles = 2 k), which")
     print(f"  is exactly what the R=2 split consumes. So the array finally")

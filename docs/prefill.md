@@ -2,7 +2,7 @@
 
 `make prefill` — `model/prefill_check.py`, `tests/test_prefill_check.py`.
 
-Decode is settled: **accept 974 tok/s single-stream**, position on batch
+Decode is settled: **accept 910 tok/s single-stream**, position on batch
 throughput. That leaves the two compute-bound workloads, and they had never
 been re-derived at the new design point.
 
@@ -66,19 +66,19 @@ reverses the LPDDR-era conclusion.
 
 | Workload | Time | Bound by | Target | Status |
 |---|---|---|---|---|
-| Decode, single-stream | 974 tok/s | **array** | ≥ 200 tok/s | met |
+| Decode, single-stream | 910 tok/s | **array** | ≥ 200 tok/s | met |
 | Decode, batch 4 | 3,898 tok/s | DRAM (saturated) | — | good |
 | Prefill 4k | 34 ms | array (dense GEMM) | ≤ 500 ms | **15× margin** |
 | Image (28 steps) | 1.91 s | **array** | ≤ 3 s | met |
 
 **The design point is coherent.** Decode is settled by the decision to accept
-974 single-stream; the other two workloads are compute-bound and comfortably
+910 single-stream; the other two workloads are compute-bound and comfortably
 inside their targets.
 
 ## 4. What is actually still open
 
 Only the question already recorded in `docs/hbm4-design-point.md` §5: whether
-a **GEMV datapath** is worth building to lift single-stream decode above 974
+a **GEMV datapath** is worth building to lift single-stream decode above 910
 tok/s.
 
 Everything else has a number and a verdict. The next piece of work should be

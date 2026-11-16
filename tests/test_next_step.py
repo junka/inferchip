@@ -11,18 +11,23 @@ import pytest
 from model.next_step import balanced_at, traffic_at
 
 
-def test_today_is_balanced_and_the_array_barely_wins():
-    """All three constraints land near 1,000 -- which is the point.
+def test_today_is_balanced_and_the_array_wins():
+    """All three constraints land near 1,000, and the array is the lowest.
 
-    At R=1 the array is 1,010, the loader 1,090 and DRAM 1,063: within 8% of
-    each other. So the array is technically the limit today, but only just,
-    and any single fix just hands the crown to one of the other two.
+    At R=1 the array is 941, the loader 1,090 and DRAM 1,063. The array was
+    1,010 until the per-tile first-block fill was measured in RTL and added to
+    `gemv_cycles_per_token`; the 7% it lost widens the spread from 8% to 16%.
+
+    The conclusion is unchanged and in fact strengthened: the array is the
+    binding constraint today, and fixing it alone does move the answer -- to
+    the loader, at 1,090. What does NOT change is that the three are close
+    enough that no single fix reaches the R=2 array ceiling of 1,761.
     """
     r = balanced_at(8, False, 1, rows=1)
     assert r["bound_by"] == "array"
     spread = max(r["array_ceiling"], r["load_ceiling"], r["dram_ceiling"]) \
         / r["result"]
-    assert spread < 1.10, "the three constraints should be close together"
+    assert spread < 1.20, "the three constraints should be close together"
 
 
 def test_widening_the_port_alone_gains_nothing():

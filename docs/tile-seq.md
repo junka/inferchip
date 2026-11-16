@@ -55,23 +55,50 @@ pass while the sequencer did nothing.
 Fault injection confirms test 1 discriminates: freezing `b_base` so every
 `n_tile` reads column 0 makes it fail immediately (`make sim-tiles-fault`).
 
-## 4. Measured: what the cycle model does not charge
+## 4. Measured against the model: the model is 48% optimistic
 
-`model/cycles.py` charges `2S-1` per tile for pipeline fill and `S` for the
-output drain. It charges **nothing** for the gap between tiles.
+`model/cycles.py` charges `K + 2S - 1` per tile plus `S` for the output drain.
+Same configuration, model against RTL:
 
-Measured overhead — every cycle the sequencer is active with no reduction
-streaming, i.e. the drain plus the launch handshake:
+| M | N | tiles | model | RTL | model/tile | RTL/tile | gap/tile |
+|---|---|---|---|---|---|---|---|
+| 8 | 16 | 4 | 172 | 254 | 43.0 | 63.5 | **20.5** |
+| 16 | 32 | 16 | 688 | 1022 | 43.0 | 63.9 | **20.9** |
 
-| config | layer cycles | tiles | overhead | per tile | tile length |
-|---|---|---|---|---|---|
-| M=8, N=16, 2 arrays | 254 | 4 | 22 (8.7%) | 5.5 | 39 |
-| M=16, N=32, 2 arrays | 1022 | 16 | 106 (10.4%) | 6.6 | 39 |
+The gap is **48%**, and it is the same per tile at two different layer sizes —
+so it is a fixed per-tile cost, not a scaling error.
 
-So the model is **~9–10% optimistic** on a layer at these shapes. That is the
-same order as the drain term the model *does* charge, so it is not a rounding
-detail — and unlike a modelling constant, it shrinks with longer K (per-tile
-overhead is fixed, tile length grows).
+**The cause is the first-block fill.** The array cannot begin until k-block 0
+is complete (`l2_chain` waits for `kb_ready[0]`), and that fill is a full
+`K_BLOCK / LD_WAYS` load — 16 cycles here, 37% of a 43-cycle tile. The model
+assumes the pipeline starts with data already present.
+
+| component | per tile |
+|---|---|
+| model: `K + 2S-1` compute | 39 |
+| model: `S` drain | 4 |
+| **first-block fill** | **16** |
+| handshake + drain sequencing | ~4.5 |
+| **RTL actual** | **63.5** |
+
+This matters more than it looks. At these shapes the fill is 37% of a tile; at
+the real design point (S=128, K_BLOCK=256, N_KB=20) a tile is ~5,400 cycles and
+a 256-cycle fill is 5% — so the model is closer to right there. But **tile
+count in the model is `m_tiles × n_tiles`**, and for short-K layers (attention!)
+tiles are numerous and short, which is exactly where this term dominates.
+
+The cycle model does not currently have this term at all. It is now measured, in
+RTL, at two layer sizes.
+
+### A smaller overhead, also uncharged
+
+Every cycle the sequencer is active with no reduction streaming — the drain
+sequencing and launch handshake, excluding the fill above:
+
+| config | layer cycles | tiles | overhead | per tile |
+|---|---|---|---|---|
+| M=8, N=16 | 254 | 4 | 22 (8.7%) | 5.5 |
+| M=16, N=32 | 1022 | 16 | 106 (10.4%) | 6.6 |
 
 The first version of this counter read **zero**, and the reason is worth
 recording: its enable required `!pending_q`, but `pending_q` is raised on the

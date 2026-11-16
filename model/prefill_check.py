@@ -1,6 +1,6 @@
 """Prefill and image generation at the HBM4E design point.
 
-Decode is settled: accept 974 tok/s at batch 1, position on batch throughput.
+Decode is settled: accept 910 tok/s at batch 1, position on batch throughput.
 That leaves the two compute-bound workloads, and this module checks them
 against their targets because the memory decision changed nothing about them
 but the numbers had never been re-derived.
@@ -174,10 +174,10 @@ def main() -> int:
     print("            Ample. The array is doing dense GEMMs, which is what")
     print("            it is shaped for.")
     print("  Image:    compute-bound at ~2 s. Array size now matters here.")
-    print("  Decode:   array-bound at 974 tok/s single-stream (batch 1),")
+    print("  Decode:   array-bound at 910 tok/s single-stream (batch 1),")
     print("            DRAM-bound at ~3900 once batching fills the tile.")
     print("\n  So the design point is coherent: decode is settled by the")
-    print("  decision to accept 974, and the other two workloads are compute-")
+    print("  decision to accept 910, and the other two workloads are compute-")
     print("  bound and comfortably inside their targets. The open question")
     print("  that remains is the one already recorded -- whether a GEMV")
     print("  datapath is worth building to lift single-stream decode.")

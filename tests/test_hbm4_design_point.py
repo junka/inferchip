@@ -34,9 +34,14 @@ def test_dram_ceiling_scales_with_bandwidth():
     assert a == pytest.approx(2 * b)
 
 
-def test_array_ceiling_at_batch1_is_about_970():
-    """The array, not DRAM, is the limit at batch 1."""
-    assert array_ceiling(batch=1) == pytest.approx(974, rel=0.05)
+def test_array_ceiling_at_batch1_is_about_910():
+    """The array, not DRAM, is the limit at batch 1.
+
+    Was 974 before the per-tile first-block fill was measured in RTL. That fill
+    is 6.6% of decode compute, so 974 was optimistic by exactly that factor --
+    the test moved rather than the claim. See docs/tile-seq.md section 4.
+    """
+    assert array_ceiling(batch=1) == pytest.approx(910, rel=0.05)
 
 
 def test_array_binds_not_dram():
@@ -49,7 +54,7 @@ def test_array_binds_not_dram():
 def test_dram_was_the_constraint_at_512_gbs():
     """Sanity on the flip: at 512 GB/s the array could have kept up 4x over."""
     assert decode_ceiling(bandwidth_tbs=0.512) == pytest.approx(243, rel=0.05)
-    # 974 array tok/s vs 243 DRAM tok/s -> DRAM bound, array 4x idle
+    # 910 array tok/s vs 243 DRAM tok/s -> DRAM bound, array 4.3x idle
     assert array_ceiling(batch=1) > 3 * decode_ceiling(bandwidth_tbs=0.512)
 
 

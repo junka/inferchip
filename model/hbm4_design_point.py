@@ -9,7 +9,14 @@ was bandwidth-bound and the array was 99.9% idle.** At 8.2 TB/s the arithmetic
 reverses -- the array becomes the limit long before memory does.
 
     DRAM ceiling at 4 bit    8.2 TB/s / 2.106 GB per token = 3,895 tok/s
-    array ceiling at batch 1 (S=128, 28 arrays)            =   974 tok/s
+    array ceiling at batch 1 (S=128, 28 arrays)            =   910 tok/s
+
+The array figure was 974 until the per-tile first-block fill was measured in
+RTL (`make sim-tiles`): the array cannot begin until k-block 0 has landed, and
+that fill is exposed at the start of EVERY tile. It is 3.4-8.0% of each decode
+layer's compute, 6.6% overall -- so 974 was 6.6% optimistic. See docs/tile-seq.md
+section 4. The bottleneck conclusion is unchanged and the ratio moves from 4.0x
+to 4.3x, but the number this project quotes should be the measured one.
 
 So HBM4E would be starved by 4x unless the array side changes too. Worse, the
 obvious fix -- more arrays -- does not work at batch 1: decode is a GEMV, one
@@ -146,9 +153,9 @@ def main() -> int:
     print(f"  DRAM ceiling             {dram:>6.0f} tok/s")
     print(f"  array ceiling, batch 1   {arr1:>6.0f} tok/s")
     print(f"\n  At 512 GB/s the DRAM ceiling was 243 tok/s and the array was")
-    print(f"  99.9% idle. At 8.2 TB/s the array binds first -- by "
-          f"{arr1 / dram:.0f}x in the wrong")
-    print(f"  direction: HBM4E would be starved at batch 1.")
+    print(f"  99.9% idle. At 8.2 TB/s the array binds first: memory could")
+    print(f"  deliver {dram / arr1:.1f}x what the array can consume, so HBM4E")
+    print(f"  would be starved at batch 1.")
 
     print("\n-- 2. why more arrays does not fix it --")
     print(f"\n  {'arrays':>7} {'batch':>6} {'tok/s':>7} {'DRAM needed':>12}")

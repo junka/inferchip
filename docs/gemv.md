@@ -38,7 +38,8 @@ after the design point moved to 8.2 TB/s. Every decode figure in this project
 was therefore computed against the old interface.
 
 At 8.2 TB/s the baseline is **546 tok/s array-bound** (the k-blocked schedule
-with a 2S−1 fill per output tile). Earlier "974 tok/s" mixed a compute-only
+with a 2S−1 fill per output tile, plus the first-block fill measured in
+RTL — see docs/tile-seq.md §4). Earlier "974 tok/s" mixed a compute-only
 number with a DRAM term that is no longer binding.
 
 ## 3. The gain
