@@ -128,7 +128,7 @@ def test_decided_rows_match_the_actual_design_point():
     rows = {r["element"]: r for r in design_readiness()}
     cap = rows["DRAM capacity"]["value"]
     bw = rows["DRAM bandwidth"]["value"]
-    assert "128" in cap, f"capacity row says {cap!r}; the decision was 128 GB"
+    assert "256" in cap, f"capacity row says {cap!r}; the HBM4E decision is 256 GB"
     assert "8.2" in bw, f"bandwidth row says {bw!r}; the decision was 8.2 TB/s"
     assert "24 GB" not in cap and "256 GB/s" not in bw, (
         "a superseded figure is back in a DECIDED row")

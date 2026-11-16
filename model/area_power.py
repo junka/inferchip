@@ -131,6 +131,26 @@ class ChipConfig:
     # sustained die power density ceiling an air-cooled package can hold
     max_sustained_w_per_mm2: float = 0.9
 
+    # ---- memory technology ------------------------------------------------
+    # "lpddr" or "hbm". The two are not interchangeable and the difference is
+    # not a constant factor:
+    #
+    #   LPDDR5X  width scales with bandwidth (BW*8/8.533 GT/s pins), so a fast
+    #            interface needs a very wide PHY -- 512 GB/s is 512 bits and
+    #            27 mm2. At 8.2 TB/s the same formula demands 7,712 pins.
+    #   HBM4E    the PHY is a fixed 2048-bit block per stack, independent of
+    #            capacity, and the DRAM dies are in the package rather than on
+    #            the logic die. Four stacks cost 5.6 mm2 on the die edge.
+    #
+    # Before this field existed the model applied the LPDDR formula to every
+    # configuration, which made 8.2 TB/s produce a 342 mm2 PHY and 742 W. That
+    # is not a parameter error -- it is the formula not applying.
+    memory: str = "lpddr"
+    # HBM geometry, used only when `memory == "hbm"`.
+    hbm_stacks: int = 4
+    hbm_phy_mm2_per_stack: float = 1.4     # 2048-bit data + control, die edge
+    hbm_pj_per_bit: float = 3.0            # read energy through the PHY
+
     @property
     def lpddr_phy_width(self) -> int:
         """Data-pin width derived from bandwidth, rounded up to a 32-bit lane.
@@ -200,10 +220,19 @@ def power_density_area_mm2(cfg: ChipConfig, w_per_mm2: "float | None" = None) ->
 
 
 def phy_area_mm2(cfg: ChipConfig) -> float:
-    # LPDDR5X PHY: ~0.045 mm^2 per 32-bit data lane, plus CA/clock/DFT logic.
-    lpddr = cfg.lpddr_phy_width / 32 * 1.4
-    pcie = cfg.pcie_area_mm2
-    return lpddr + pcie
+    """Memory PHY on the logic die, plus PCIe.
+
+    The two technologies are structurally different, not scaled versions of one
+    another -- see the `memory` field.
+    """
+    if cfg.memory == "hbm":
+        # Fixed per stack and independent of bandwidth: an HBM stack has a
+        # 2048-bit interface no matter how fast it runs or how much it holds.
+        mem = cfg.hbm_stacks * cfg.hbm_phy_mm2_per_stack
+    else:
+        # LPDDR5X: ~0.045 mm^2 per 32-bit data lane, plus CA/clock/DFT logic.
+        mem = cfg.lpddr_phy_width / 32 * 1.4
+    return mem + cfg.pcie_area_mm2
 
 
 @dataclass
@@ -288,10 +317,18 @@ def power_estimate(cfg: ChipConfig, util: float, die_mm2: float,
     clock = compute * cfg.clock_overhead_fraction
 
     bits_per_s = cfg.bw_gbs * 1e9 * 8
-    dram = bits_per_s * dram_pj_per_bit * 1e-12
-    # DRAM refresh / activate overhead ~ 18% of streaming power
-    dram *= 1.18
-    phy = bits_per_s * cfg.lpddr_pj_per_bit * 1e-12
+    if cfg.memory == "hbm":
+        # HBM's DRAM energy is per bit through the stack interface; there is no
+        # separate on-die PHY energy to add beyond the same interface cost, so
+        # the two terms carry the same pJ/bit rather than LPDDR's different
+        # pair. The refresh/activate uplift still applies.
+        dram = bits_per_s * cfg.hbm_pj_per_bit * 1e-12 * 1.18
+        phy = bits_per_s * cfg.hbm_pj_per_bit * 1e-12
+    else:
+        dram = bits_per_s * dram_pj_per_bit * 1e-12
+        # DRAM refresh / activate overhead ~ 18% of streaming power
+        dram *= 1.18
+        phy = bits_per_s * cfg.lpddr_pj_per_bit * 1e-12
 
     pcie_bits = cfg.pcie_width * 32e9  # Gen5, 32 GT/s per lane
     pcie = pcie_bits * cfg.pcie_pj_per_bit * 1e-12

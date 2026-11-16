@@ -277,9 +277,9 @@ def design_readiness() -> List[Dict[str, str]]:
         # A stale row marked DECIDED is worse than a stale default: a default
         # is visibly a parameter, whereas this reads as settled state.
         {"element": "DRAM capacity", "status": "DECIDED",
-         "value": "128 GB",
-         "blocked_by": "-- (whole model at 4 bit is 19.1 GB; 128 GB leaves "
-                       "room for long context and future models)"},
+         "value": "256 GB (HBM4E, 4 x 64 GB)",
+         "blocked_by": "-- (whole model at 4 bit is 19.1 GB; the HBM4E stack "
+                       "count fixes capacity at 256 GB)"},
         {"element": "DRAM bandwidth", "status": "DECIDED",
          "value": "8.2 TB/s (HBM4E, 4 stacks)",
          "blocked_by": "-- (superseded the 256 GB/s LPDDR5X interface)"},

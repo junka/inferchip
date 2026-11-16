@@ -99,19 +99,26 @@ What it is **not** good for yet: single-stream decode speed.
 `make dp` reports a die and a TDP. Neither is the design point's, and this
 records why rather than leaving the caveat in prose.
 
-### The reported die carries an LPDDR PHY
+### The reported die carried an LPDDR PHY — now fixed
 
-`design_point_summary()` documents that `area_power.py` models an LPDDR PHY
-sized from bandwidth, and that at 8.2 TB/s this would give a nonsense die. It
-then calls `ChipConfig()` anyway — **whose default is 512 GB/s**, the LPDDR
-part. So the reported 372 mm² includes a 27.4 mm² LPDDR PHY, and the 173 W
-includes that PHY's power.
+`design_point_summary()` used to document that `area_power.py` models an LPDDR
+PHY sized from bandwidth, note that at 8.2 TB/s this gives a nonsense die, and
+then call `ChipConfig()` anyway — **whose default is 512 GB/s**, the LPDDR part.
+The reported 372 mm² carried a 27.4 mm² LPDDR PHY.
 
-The HBM figure is 5.6 mm² of interface — four 2048-bit blocks on the die edge,
-with the memory in the package. Swapping it in gives **~350 mm², not 372**: about
-6% smaller.
+`ChipConfig` now has a `memory` field. The two technologies are structurally
+different rather than scaled versions of one another:
 
-The lesson is not the 22 mm². It is that **a caveat in prose does not remove a
+| | LPDDR5X | HBM4E |
+|---|---|---|
+| PHY width | derived from bandwidth (BW·8 / 8.533 GT/s pins) | **fixed 2048 bits per stack** |
+| PHY area @ this design | 27.4 mm² (512 GB/s) | **5.6 mm²** (4 stacks) |
+| At 8.2 TB/s | would demand 7,712 pins, 342 mm² | unchanged — width is not a function of rate |
+
+So `make dp` now reports **353 mm²**, the design point's die, instead of an
+LPDDR part wearing an HBM bandwidth.
+
+The lesson is not the 19 mm². It is that **a caveat in prose does not remove a
 term from the arithmetic.** The docstring said the right thing for months while
 the code computed the wrong one, and nothing compared them.
 

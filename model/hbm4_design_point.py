@@ -110,12 +110,16 @@ def design_point_summary() -> Dict[str, object]:
     models an LPDDR PHY sized from bandwidth, which at 8.2 TB/s would give 121
     channels and a nonsense die -- HBM's PHY is four 2048-bit interfaces on the
     die edge (5.6 mm2 total) plus an interposer that is *not* part of the die.
-    So the config here keeps the LPDDR-shaped fields at their default and the
-    HBM memory is accounted separately.
+    The die now comes from `ChipConfig(memory="hbm")`, which uses HBM's fixed
+    per-stack PHY area instead of deriving a pin width from bandwidth. The
+    package is still accounted separately: an interposer is not a die.
     """
-    # peak_tops and sram_mb drive the die; DRAM fields are not used because the
-    # HBM PHY and package are outside this model (see docstring).
-    cfg = ChipConfig()
+    # `area_power.ChipConfig` now has an HBM path, so the die this reports is
+    # the design point's rather than an LPDDR part wearing an HBM bandwidth.
+    # The package (CoWoS interposer) is still outside the model -- that is a
+    # separate line item, not a die area.
+    cfg = ChipConfig(memory="hbm", bw_gbs=HBM4E["bandwidth_tbs"] * 1000.0,
+                     hbm_stacks=HBM4E["stacks"], dram_gb=HBM4E["capacity_gb"])
     a = area_estimate(cfg)
     t = tdp_estimate(cfg, a.die_mm2_padded)
     c = cost_estimate(cfg, a.die_mm2_padded)
@@ -244,7 +248,12 @@ def main() -> int:
     print("\n-- 4. the honest summary --")
     s = design_point_summary()
     print(f"\n  die (compute only)   {s['die_mm2']:.0f} mm2")
-    print(f"  TDP                  {s['tdp_w']:.0f} W (compute; HBM in the package adds more)")
+    print(f"  TDP                  {s['tdp_w']:.0f} W  ** AT PEAK BANDWIDTH **")
+    print(f"                         the memory term assumes the full "
+          f"{HBM4E['bandwidth_tbs']:.1f} TB/s")
+    print(f"                         streams continuously; decode uses 46% of")
+    print(f"                         it at 4-bit, so see section 1b for both")
+    print(f"                         definitions before quoting this number")
     print(f"  silicon              ${s['silicon_usd']:.0f}")
     print(f"  DRAM                 ${s['dram_usd']:,.0f}")
     print(f"  package              {s['package_note']}")
