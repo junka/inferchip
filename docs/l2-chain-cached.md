@@ -1,0 +1,89 @@
+# `l2_chain_cached`: the chain against a real memory level
+
+`make sim-cached` — `rtl/l2_chain_cached.sv`, `sim/test_l2_chain_cached.py`.
+
+`l2_chain` has always been verified against an abstract delayed model: addresses
+into nothing, latency as a testbench parameter. That was honest while the
+question was *does the sequencing work*. It stops being honest once the question
+is *how much L2 read bandwidth does a layer need*, because the answer depends on
+a hit rate, and nothing in the chain had one.
+
+This wrapper puts `l2_cache` between the loader and external memory. It is the
+first time a reduction in the chain reads operands that came through a level
+which either **had them or did not**.
+
+## 1. Why a wrapper and not a parameter
+
+A `USE_CACHE` flag inside `l2_chain` would make one module mean two things, and
+the timing differs: with a cache the loader stalls on a miss, without one it
+stalls only on latency. Separate tops keep the existing bench testing exactly
+what it tested before, and make the comparison a comparison of runs rather than
+of branches.
+
+## 2. The one piece of glue that matters
+
+The loader drives `mem_req` as a **one-cycle pulse** and does not check whether
+the receiver took it. The cache's `req` is level-sensitive and consumed only
+when `req_ready` is high. Connecting them directly loses every request presented
+while the cache is busy — measured on a bare cache as **4 issued, 1 served,
+3 dropped** (`docs/l2-cache.md` §4).
+
+So the pulse is **held** until the cache takes it, and the `k` is latched with
+it. Holding the flag while letting `k` float is how a request gets paired with
+the next one's index.
+
+## 3. The depth contract, which nothing used to check
+
+```
+loader:  can_issue only while outstanding < MAX_OUT   -> at most MAX_OUT
+cache:   a request enters on present, leaves when its response is TAKEN
+```
+
+Those are the same set, so **`QDEPTH >= MAX_OUT` is sufficient** and the loader
+cannot overrun the queue. Below that, every burst loses `MAX_OUT - QDEPTH`
+requests silently. The defaults happen to match (4 and 4); this module checks the
+relationship at elaboration instead of relying on the coincidence.
+
+## 4. The measurement, and why it is the point
+
+Run the same reduction twice. The second pass asks for exactly the groups the
+first installed:
+
+| `CACHE_LINES` | cold pass | warm pass | effect |
+|---|---|---|---|
+| 8 (working set does not fit) | 157 cycles, 0 hits | 157 cycles, 0 hits | none |
+| 64 (fits) | 157 cycles, 0 hits | **93 cycles, 32 hits** | **41% faster** |
+
+This is the reuse `make cache` §4 predicts, measured on the stream the hardware
+actually emits rather than on a bench-authored pattern. And the second column
+that matters is *cycles*: a hit rate that did not translate into time would mean
+the cache sits off the critical path — a failure mode a hit count alone cannot
+detect.
+
+The `LINES=8` row is the model's "below the working set → 0%" claim in RTL. It is
+not an assertion about a number; it is the relationship, and it holds in both
+directions.
+
+## 5. What this does not establish
+
+- **One reduction, not a layer.** `l2_chain` does a single reduction per
+  `start`; the multi-tile reuse the walk order exists for is a `tile_seq`
+  property, and wiring the cache under `tile_seq` is the next step.
+- **The capacity is a sample.** `LINES` spans the two regimes; it is not sized
+  to a layer.
+- **The cache is still the measurement block**, with tags and eviction, which
+  the design argues neither level should have. What this establishes is that
+  the reuse is real and convertible into cycles. Turning it into a scratchpad
+  schedule — where the controller decides what is resident — remains the work.
+
+## 6. A harness trap worth recording
+
+`all_done` is `&done`, and `done` is a **single-cycle pulse**. Reading it after
+a `Timer(1ns)` delay samples the following cycle and misses it, which presents
+as "the chain never finished" while `idle` is already high. The bench now
+samples in the pre-update view, which is the same discipline the memory models
+needed (`docs/l2-chain.md` §5).
+
+The other trap: a list comprehension using `k` as its loop variable shadows a
+module-level name and produces `UnboundLocalError`, which reads like a missing
+variable rather than a shadowing bug.

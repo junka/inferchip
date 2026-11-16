@@ -41,7 +41,8 @@ def main() -> int:
                str(ROOT / "rtl/l2_loader.sv"),
                str(ROOT / "rtl/l2_chain.sv"),
                str(ROOT / "rtl/tile_seq.sv"),
-               str(ROOT / "rtl/l2_cache.sv")]
+               str(ROOT / "rtl/l2_cache.sv"),
+               str(ROOT / "rtl/l2_chain_cached.sv")]
     top = os.environ.get("TOP", "sys_array")
     kblock = int(os.environ.get("K_BLOCK", "16"))
     build_dir = ROOT / "sim" / "build" / f"{top}_s{side}"
@@ -49,7 +50,7 @@ def main() -> int:
 
     runner = get_runner(sim)
     params = {"S": side}
-    if top not in ("tile_sram", "a_broadcast", "l2_loader", "l2_cache"):
+    if top not in ("tile_sram", "a_broadcast", "l2_loader", "l2_cache", "l2_chain_cached"):
         params["W_ACC"] = 32
     if top in ("array_tile", "array_layer", "tile_sram", "multi_array"):
         params["K_BLOCK"] = kblock
@@ -80,6 +81,13 @@ def main() -> int:
         params["R_SPLIT"] = int(os.environ.get("R_SPLIT", "1"))
         params["ORDER"] = int(os.environ.get("ORDER", "0"))
         params["FAULT_FREEZE_B"] = int(os.environ.get("FAULT_FREEZE_B", "0"))
+    if top == "l2_chain_cached":
+        params["K_BLOCK"] = kblock
+        params["N_KB"] = int(os.environ.get("N_KB", "2"))
+        params["N"] = int(os.environ.get("N_ARR", "2"))
+        params["LD_WAYS"] = int(os.environ.get("LD_WAYS", "1"))
+        params["R_SPLIT"] = int(os.environ.get("R_SPLIT", "1"))
+        params["LINES"] = int(os.environ.get("CACHE_LINES", "8"))
     if top == "l2_cache":
         params["LD_WAYS"] = int(os.environ.get("LD_WAYS", "1"))
         params["N"] = int(os.environ.get("N_ARR", "2"))
@@ -127,7 +135,8 @@ def main() -> int:
                              "l2_loader": "test_l2_loader",
                              "l2_chain": "test_l2_chain",
                              "tile_seq": "test_tile_seq",
-                             "l2_cache": "test_l2_cache"}.get(
+                             "l2_cache": "test_l2_cache",
+                             "l2_chain_cached": "test_l2_chain_cached"}.get(
                                  top, "test_sys_array"))
     # cocotb only turns failures into a non-zero exit under pytest; here the
     # runner returns normally even when a testcase failed, so a bare

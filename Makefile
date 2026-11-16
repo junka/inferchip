@@ -1,7 +1,7 @@
 PY ?= python3
 PYTEST ?= $(PY) -m pytest
 
-.PHONY: help budget area power cycles cycles-check edge-check sram-check timing sram-audit cache chain devmem capacity tps compete soc ladder hbm4 buy dp prefill gemv tma next synth synth-sky130 sim sim-tile sim-layer sim-reduce sim-gemv sim-gemv-e2e sim-ldways sim-abroadcast sim-multi sim-loader sim-chain sim-tiles sim-cache sim-vl sim-vl-128 sim-all json test lint clean
+.PHONY: help budget area power cycles cycles-check edge-check sram-check timing sram-audit cache chain devmem capacity tps compete soc ladder hbm4 buy dp prefill gemv tma next synth synth-sky130 sim sim-tile sim-layer sim-reduce sim-gemv sim-gemv-e2e sim-ldways sim-abroadcast sim-multi sim-loader sim-chain sim-tiles sim-cache sim-cached sim-vl sim-vl-128 sim-all json test lint clean
 
 help:
 	@echo "infchip — stage 0 (model + spec)"
@@ -45,6 +45,7 @@ help:
 	@echo "  make sim-chain  the whole chain: L2 -> loader -> arrays, end to end"
 	@echo "  make sim-tiles  a whole layer: every output tile, in sequence"
 	@echo "  make sim-cache  L2 hit rate in RTL, against the model's prediction"
+	@echo "  make sim-cached the chain reading through a real memory level"
 	@echo "  make gemv-b3  S=128 GEMV on b3 (needs 62 GB to verilate)"
 	@echo "  make sim-vl   Verilator C++ bench (S=8, scales to 128)"
 	@echo "  make sim-all  all RTL testbenches"
@@ -158,6 +159,15 @@ sim-cache:
 	TOP=l2_cache TEST_MODULE=test_l2_cache ARRAY_S=4 N_ARR=2 CACHE_LINES=8 $(PY) sim/run_sim.py
 	TOP=l2_cache TEST_MODULE=test_l2_cache ARRAY_S=4 N_ARR=2 CACHE_LINES=16 $(PY) sim/run_sim.py
 	TOP=l2_cache TEST_MODULE=test_l2_cache ARRAY_S=8 N_ARR=4 LD_WAYS=2 CACHE_LINES=8 $(PY) sim/run_sim.py
+
+# The chain with l2_cache in the operand path -- the first time a reduction
+# reads operands that came through a level which either had them or did not.
+# LINES spans "working set fits" and "does not fit", which is the distinction
+# make cache predicts.
+sim-cached:
+	TOP=l2_chain_cached TEST_MODULE=test_l2_chain_cached ARRAY_S=4 K_BLOCK=16 N_KB=2 N_ARR=2 CACHE_LINES=64 $(PY) sim/run_sim.py
+	TOP=l2_chain_cached TEST_MODULE=test_l2_chain_cached ARRAY_S=4 K_BLOCK=16 N_KB=2 N_ARR=2 CACHE_LINES=8 $(PY) sim/run_sim.py
+	TOP=l2_chain_cached TEST_MODULE=test_l2_chain_cached ARRAY_S=8 K_BLOCK=32 N_KB=3 N_ARR=2 LD_WAYS=2 CACHE_LINES=128 $(PY) sim/run_sim.py
 
 # Does the response-hold logic discriminate? Dropping the response after one
 # cycle is the bug the hold test exists to catch.
