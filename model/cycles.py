@@ -57,7 +57,15 @@ class ArrayConfig:
     clock_ghz: float = 1.5
     sram_bytes_per_cycle: float = 512.0   # local SRAM feed, bytes/clock
     local_sram_bytes: float = 256 * 1024
-    chip_dram_gbs: float = 256.0          # shared across all arrays
+    # Shared across all arrays. 8.2 TB/s is the HBM4E design point; the
+    # LPDDR5X figure of 256 GB/s was the default long after the decision moved,
+    # which made every decode figure include a DRAM term that no longer binds.
+    # model/gemv.py worked around it by computing its own ceiling, so the two
+    # models disagreed -- gemv said "array-bound at 910", cycles.py said
+    # "122,880 cycles, 91% DRAM stall" for the same layer. Fixed here rather
+    # than worked around, because cycles.py is where every other number in the
+    # project comes from.
+    chip_dram_gbs: float = 8200.0
     l2_bytes: float = 64 * 1024 * 1024
     buffer_stages: int = 2
     # Whether intermediate activations stay in L2 between layers. A good
@@ -242,13 +250,25 @@ class TilingReport:
 
 def model_layer(name: str, m: int, k: int, n: int,
                 array: ArrayConfig, tile: TileConfig,
-                n_arrays: int = 1) -> LayerResult:
+                n_arrays: int = 1, r_split: int = 1) -> LayerResult:
     """Closed-form cycles for one (M,K,N) GEMM across ``n_arrays`` parallel arrays.
 
     Arrays split the N dimension: array i owns columns i::n_arrays. Compute time
     is the slowest slice; DRAM traffic is chip-wide and counted once.
+
+    ``r_split`` is the GEMV K-split: R rows of the array each take a different
+    contiguous chunk of K, so the K-loop is R times shorter and a log2(R)
+    reduction combines the partials. This is what ``tile_sram``'s R_SPLIT and
+    ``gemv_reduce`` implement in RTL.
+
+    It was missing here, which was a real gap: every number this module produces
+    was R=1, while the design point's main workload (batch-1 decode) is a GEMV
+    that exists to use the split. The R=2 figure in `next_step.py` came from
+    `gemv.py`'s own formula and had never been reconciled with this model -- 
+    which is why that row is labelled "if fed".
     """
     s = array.side
+    r_split = max(1, r_split)
     n_local = math.ceil(n / max(n_arrays, 1))
     m_tiles = math.ceil(m / s)
     n_tiles = math.ceil(n_local / s)
@@ -261,6 +281,12 @@ def model_layer(name: str, m: int, k: int, n: int,
     # long, and each cycle does s*s MACs. That telescopes to padded MACs / s^2.
     padded_macs_local = (m_tiles * s) * (k_blocks * k_blk) * (n_tiles * s)
     compute_cycles = padded_macs_local / (s * s)
+    # The K-split divides the k-loop across R row-groups, so the padded
+    # execution shrinks by R. The fixed 2S-1 fill/drain is charged per tile
+    # below and is NOT divided -- that asymmetry is why the split has
+    # diminishing returns as tiles get shorter.
+    if r_split > 1:
+        compute_cycles = compute_cycles / r_split
 
     # Padding waste decomposes exactly into three disjoint pieces:
     #   edge (M-pad + N-pad, computed over the *unpadded* K)
@@ -385,8 +411,20 @@ def model_layer(name: str, m: int, k: int, n: int,
         # dram, and the fill is already inside that), or compute does -- but
         # compute cannot start until the first chunk lands, so it pays a
         # one-chunk fill that DRAM does not.
+        # Deeper buffering must never HURT. The previous form added
+        # `dram/chunks * (stages-1)` unconditionally, so totals rose
+        # 449211 -> 449220 -> 449230 as stages went 2 -> 3 -> 4: once the
+        # arrays are the critical path, extra prefetch depth is simply unused
+        # and cannot cost cycles.
+        #
+        # What the fill actually costs is the part of it NOT hidden behind
+        # compute. With `stages` buffers the pipeline can run `stages-1` chunks
+        # of DRAM time ahead; the exposed part is whatever exceeds the mismatch
+        # between the two rates, and it is bounded by the finite number of
+        # chunks in the layer.
         fill = dram_cycles / chunks * (array.buffer_stages - 1)
-        total = max(compute_cycles + fill, dram_cycles)
+        hidable = max(0.0, compute_cycles - dram_cycles)
+        total = max(compute_cycles + max(0.0, fill - hidable), dram_cycles)
     dram_stall = max(0.0, total - compute_cycles)
 
     cyc = LayerCycles(

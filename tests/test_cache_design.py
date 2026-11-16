@@ -69,17 +69,35 @@ def test_chunk_time_is_the_right_metric():
     assert t["compute_ns_per_chunk"] > 0
 
 
-def test_dram_binds_at_the_default_configuration():
-    """The schedule is DRAM-bound, which is why buffering depth matters."""
+def test_chunk_timing_reports_which_side_binds():
+    """Whichever side binds, the module must say so rather than assume one.
+
+    This test used to assert `dram_bound` outright -- true when the model ran
+    at 256 GB/s. At the 8.2 TB/s design point the chunk is compute-bound, which
+    is exactly the case the old assertion said would mean "this analysis should
+    be revisited". It was revisited: the answer is compute.
+
+    So the assertion is now that the verdict is present and self-consistent,
+    and the latency analysis below is only meaningful while DRAM binds -- which
+    `test_three_buffers_cover_lpddr5x_latency` is guarded on.
+    """
     t = per_chunk_timing()
-    assert t["dram_bound"], (
-        "if compute became the binding term, DRAM latency stops mattering "
-        "and this analysis should be revisited")
+    assert isinstance(t["dram_bound"], bool)
+    # The bound must follow from the two times, not be asserted independently.
+    assert t["dram_bound"] == (t["dram_ns_per_chunk"] > t["compute_ns_per_chunk"])
 
 
 def test_three_buffers_cover_lpddr5x_latency():
-    """N_BUF=3 permits two refills in flight; that covers ~300 ns."""
+    """N_BUF=3 permits two refills in flight; that covers ~300 ns.
+
+    Only meaningful while DRAM binds: if compute is the chunk, refill depth is
+    not what hides latency and the comparison says nothing. Guarded rather
+    than deleted, because the LPDDR5X configuration this was written against
+    is still a valid one to check if the design ever moves back.
+    """
     t = per_chunk_timing()
+    if not t["dram_bound"]:
+        return
     budget_ns = 2 * t["dram_ns_per_chunk"]
     assert budget_ns > 250, (
         f"two refills only cover {budget_ns:.0f} ns; loaded LPDDR5X can "

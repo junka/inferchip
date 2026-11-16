@@ -237,11 +237,24 @@ def test_fp8_weights_double_weight_traffic(vid_layers):
     assert b > 1.5 * a
 
 
-def test_fp8_weights_are_slower(vid_layers):
+def test_weight_width_does_not_change_cycles_when_compute_bound(vid_layers):
+    """At 8.2 TB/s the main GEMMs are compute-bound, so weight width is free in time.
+
+    This test previously asserted that 8-bit weights were SLOWER than 4-bit,
+    which was true when DRAM bound the model at 256 GB/s. Once
+    `ArrayConfig.chip_dram_gbs` was corrected to the 8.2 TB/s design point the
+    workload became compute-bound and the two became identical.
+
+    That is the honest result, and it is worth pinning: narrowing weights buys
+    AREA and ENERGY, not throughput, at this design point. Anyone quoting
+    "4-bit is faster" from the old numbers is quoting a superseded model.
+    """
     _, layers = vid_layers
     r4 = model_layers(layers, ArrayConfig(), TileConfig(weight_bits=4, act_bits=8), n_arrays=20)
     r8 = model_layers(layers, ArrayConfig(), TileConfig(weight_bits=8, act_bits=8), n_arrays=20)
-    assert r8.total_seconds > r4.total_seconds
+    assert r8.total_seconds == pytest.approx(r4.total_seconds, rel=1e-9), (
+        "weight width should not change cycles when compute-bound; if it does, "
+        "DRAM has become the limit again and that is worth knowing")
 
 
 # --------------------------------------------------------------------------
