@@ -35,7 +35,8 @@ def main() -> int:
                str(ROOT / "rtl/tile_sram.sv"), str(ROOT / "rtl/array_tile.sv"),
                str(ROOT / "rtl/array_layer.sv"), str(ROOT / "rtl/acc_drain.sv"),
                str(ROOT / "rtl/sram_port.sv"),
-               str(ROOT / "rtl/gemv_reduce.sv")]
+               str(ROOT / "rtl/gemv_reduce.sv"),
+               str(ROOT / "rtl/a_broadcast.sv")]
     top = os.environ.get("TOP", "sys_array")
     kblock = int(os.environ.get("K_BLOCK", "16"))
     build_dir = ROOT / "sim" / "build" / f"{top}_s{side}"
@@ -43,7 +44,7 @@ def main() -> int:
 
     runner = get_runner(sim)
     params = {"S": side}
-    if top != "tile_sram":
+    if top not in ("tile_sram", "a_broadcast"):
         params["W_ACC"] = 32
     if top in ("array_tile", "array_layer", "tile_sram"):
         params["K_BLOCK"] = kblock
@@ -60,6 +61,9 @@ def main() -> int:
         params["R_SPLIT"] = int(os.environ.get("R_SPLIT", "1"))
     if top in ("tile_sram", "array_layer"):
         params["LD_WAYS"] = int(os.environ.get("LD_WAYS", "1"))
+    if top == "a_broadcast":
+        params["N"] = int(os.environ.get("N_ARR", "4"))
+        params["LANES"] = int(os.environ.get("LD_WAYS", "1"))
     runner.build(
         sources=sources,
         hdl_toplevel=top,
@@ -75,7 +79,8 @@ def main() -> int:
                              "array_layer": "test_array_layer",
                              "tile_sram": "test_sram_port",
                              "array_layer": "test_array_layer",
-                             "gemv_reduce": "test_gemv_reduce"}.get(
+                             "gemv_reduce": "test_gemv_reduce",
+                             "a_broadcast": "test_a_broadcast"}.get(
                                  top, "test_sys_array"))
     # cocotb only turns failures into a non-zero exit under pytest; here the
     # runner returns normally even when a testcase failed, so a bare
@@ -92,6 +97,7 @@ def main() -> int:
                    "DEMAND_BYTES": os.environ.get("DEMAND_BYTES", "0"),
                    "PORT_BYTES": os.environ.get("PORT_BYTES", "64"),
                    "LD_WAYS": os.environ.get("LD_WAYS", "1"),
+                   "N_ARR": os.environ.get("N_ARR", "4"),
                    "PYTHONPATH": f"{USER_SITE}:{ROOT / 'sim'}:{ROOT}"},
     )
     try:
