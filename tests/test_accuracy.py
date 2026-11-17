@@ -284,3 +284,56 @@ def test_rescale_truncation_error_falls_with_fractional_bits():
     extras = [e for _, e, _ in rows]
     assert extras == sorted(extras, reverse=True), (
         f"truncation error is not monotone in fractional bits: {extras}")
+
+
+def test_scale_channel_prices_three_distinct_options():
+    """The exponent channel model must keep its three options separable.
+
+    The point of this model is that "wide" and "hold" are the SAME hardware
+    with different switching, while "shared" is genuinely different. If a
+    refactor ever collapsed wide and hold into one row, the model would stop
+    answering the question it was written for -- and the answer would look
+    unchanged, which is why this is pinned.
+    """
+    from model.fp4_scale_channel import analyse
+
+    r = analyse(side=128)
+    by = {c.name: c for c in r["channels"]}
+
+    assert set(by) == {"wide", "shared", "hold"}
+
+    # wide and hold are the same wires and the same area
+    assert by["wide"].wire_bytes == by["hold"].wire_bytes
+    assert by["wide"].area_kb == by["hold"].area_kb
+    # ... and both differ from shared in exactly the wire
+    assert by["shared"].wire_bytes < by["wide"].wire_bytes
+
+    # A full exponent side-band is 2x the codes it scales, so data+exponents
+    # is 3x data. That ratio is the whole argument for `shared`.
+    assert r["exp_bytes"] == 2.0 * r["data_bytes"]
+    assert abs(by["wide"].wire_bytes / r["data_bytes"] - 3.0) < 1e-9
+
+    # `shared` steals one step per microscaling block.
+    assert abs(by["shared"].overhead - 1.0 / 32) < 1e-12
+    assert by["wide"].overhead == 0.0
+
+
+def test_scale_channel_overhead_falls_as_the_block_grows():
+    """A longer microscaling block makes `shared` cheaper and leaves `wide` flat.
+
+    This is the trade the model exists to expose: the case for wide wires is a
+    SHORT block, and §4d said the accuracy case is a block of ~32. So the two
+    pull in the same direction, which is worth being able to see.
+    """
+    from model.fp4_scale_channel import analyse
+
+    overheads = [analyse(side=128, block=b)["channels"][1].overhead
+                 for b in (16, 32, 64)]
+    assert overheads == sorted(overheads, reverse=True), overheads
+    for b, ov in zip((16, 32, 64), overheads):
+        assert abs(ov - 1.0 / b) < 1e-12
+
+    # Wide's cost is independent of the block length: that is the difference.
+    wides = [analyse(side=128, block=b)["channels"][0].wire_bytes
+             for b in (16, 32, 64)]
+    assert wides[0] == wides[1] == wides[2]

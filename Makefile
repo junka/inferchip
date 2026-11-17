@@ -1,7 +1,7 @@
 PY ?= python3
 PYTEST ?= $(PY) -m pytest
 
-.PHONY: help budget area power cycles cycles-check edge-check sram-check timing sram-audit cache chain devmem capacity tps compete soc ladder hbm4 buy dp prefill gemv tma next accuracy synth synth-sky130 sim sim-tile sim-layer sim-reduce sim-gemv sim-gemv-e2e sim-ldways sim-abroadcast sim-multi sim-loader sim-chain sim-tiles sim-cache sim-cached sim-vl sim-vl-128 sim-fp4-pe sim-fp4-block sim-fp4-array sim-fp4-sram sim-all json test lint clean
+.PHONY: help budget area power cycles cycles-check edge-check sram-check timing sram-audit cache chain devmem capacity tps compete soc ladder hbm4 buy dp prefill gemv tma next accuracy fp4-scale synth synth-sky130 sim sim-tile sim-layer sim-reduce sim-gemv sim-gemv-e2e sim-ldways sim-abroadcast sim-multi sim-loader sim-chain sim-tiles sim-cache sim-cached sim-vl sim-vl-128 sim-fp4-pe sim-fp4-block sim-fp4-array sim-fp4-sram sim-all json test lint clean
 
 help:
 	@echo "infchip — stage 0 (model + spec)"
@@ -31,6 +31,7 @@ help:
 	@echo "  make tma      TMA-style load acceleration: what applies"
 	@echo "  make next     what to build next, ranked against one measure"
 	@echo "  make accuracy does 4-bit hold? quantised GEMM vs the exact one"
+	@echo "  make fp4-scale how the FP4 block exponent reaches the array"
 	@echo "  make synth    Yosys synthesis: cell counts, MAC-area check"
 	@echo "  make synth-sky130  same, with real Sky130 cell areas"
 	@echo "  make sim      systolic-array RTL testbench (S=8)"
@@ -359,6 +360,11 @@ next:
 # Cheapest thing in the 4-bit project and the most likely to change the plan.
 accuracy:
 	$(PY) -m model.accuracy
+
+# How the FP4 block exponent reaches the array. The wire is 2x the data it
+# scales; the information is 1/32 of it. Three channels priced.
+fp4-scale:
+	$(PY) -m model.fp4_scale_channel
 
 # Yosys synthesis: generic cell/transistor counts for a PE and small arrays.
 # Gives an independent estimate of area_power.mac_um2 (the largest cost term).
