@@ -221,32 +221,73 @@ infer a block boundary it is not told about.
    it pipes behind the next block's MACs, and only RTL answers that.
 
 **If block-32 is too expensive structurally, the answer is a longer block, not
-a better PE** — and §4a already showed how much a wider block costs in skew
-(§4c), so the two constraints pull opposite ways.
+a better PE** — and §4c now answers that: it is not too expensive. RTL measures
+a k-block's marginal cost as `K_BLOCK`, so there is no per-block skew to
+amortise and no tension to resolve.
 
-## 4c. Block length trades skew against scale traffic
+## 4c. Block length: the 4.49x was wrong, and RTL says so
 
-Measured on the existing gapless-period model (`K_BLOCK + 2S - 1` per block,
-S=128, K=2560):
+**This section originally claimed block-32 costs 4.49x the cycles of block-256**,
+by charging `K_BLOCK + 2S - 1` per k-block:
 
-| `K_BLOCK` | blocks | cycles | skew overhead |
+| `K_BLOCK` | blocks | cycles (as claimed) | skew overhead |
 |---|---|---|---|
 | 256 | 10 | 5110 | 50% |
 | 32 | 80 | 22960 | **89%** |
 
-Block-32 costs **4.49x** the cycles of block-256 on the same K. The reason is
-not extra fill — total fill is `K/ways` either way. It is that `2S-1 = 255`
-cycles of skew are paid **per block**, and there are eight times more blocks.
+That arithmetic was done by hand and never went through `cycles.py`, which says
+the opposite at `cycles.py:337`: the fill of block `i+1` **overlaps** the drain
+of block `i`, so `2S-1` is paid **per tile**, not per k-block. The claim and the
+model contradicted each other and the claim was the one written into this doc.
 
-So the two requirements conflict:
+### Measured: the marginal cost of a k-block is `K_BLOCK`, not `K_BLOCK + 2S - 1`
 
-* microscaling wants a **short** block (32) for accuracy
-* the systolic array wants a **long** block (256) to amortise its skew
+`sim/run_cycles_check.py` at S=8, K_BLOCK=16, varying only the number of
+k-blocks:
 
-The 4.49x is the size of that conflict. Reconciling it — a scale block that is
-shorter than the `K_BLOCK` but longer than 32, or a PE that applies scales
-without restarting the pipeline — is the design work the accuracy result
-creates.
+| `N_KB` | `K` | RTL cycles |
+|---|---|---|
+| 3 | 48 | 64 |
+| 4 | 64 | 80 |
+| 6 | 96 | 112 |
+| 9 | 144 | 160 |
+| 12 | 192 | 208 |
+
+Perfectly linear, slope **16.0 cycles per k-block** — exactly `K_BLOCK`. A
+per-block skew would give 31. The intercept is 16, which is `2S-1 = 15` plus
+the one control cycle the closed loop already charges. So the skew is exposed
+**once per tile** and the k-blocks are genuinely gapless.
+
+### The tension is therefore absent, and slightly inverted
+
+`make cycles` at S=128, K=2560, varying `K_BLOCK`:
+
+| shape | 32 | 64 | 128 | 256 | b32/b256 |
+|---|---|---|---|---|---|
+| 128x2560x128 | **2975** | 3007 | 3071 | 3199 | 0.93x |
+| 128x2560x512 | **11900** | 12028 | 12284 | 12796 | 0.93x |
+| 128x11008x512 | **45692** | 45820 | 46076 | 46588 | 0.98x |
+| 128x16384x4096 | **537568** | 538592 | 540640 | 544736 | 0.99x |
+
+**Block-32 is faster than block-256 at every shape tested.** Both remaining
+terms are linear in the k-block count:
+
+* `first_fill = k_blk / ways` — total `K/ways`, independent of `k_blk`
+* `compute` — padded MACs / `S^2`, independent of `k_blk`
+
+The only reason block-32 wins is that `first_fill` is charged as
+`k_blk/ways` per k-block while the *number* of k-blocks rises as `1/k_blk`, so
+a longer block exposes a larger first fill. It is a sub-1% effect at realistic
+shapes, which is why it stayed invisible.
+
+**So there is no 4.49x conflict to reconcile.** The two requirements do not
+pull against each other: microscaling's block-32 is, if anything, the cheaper
+choice, and the design is free to take it on accuracy grounds alone.
+
+What the block length *does* decide is something §4c never asked: **how many
+tiles a layer has**, and therefore how much of the fixed per-tile cost — the
+`2S-1` skew and the `K_BLOCK/ways` first fill — the whole layer pays. That is a
+tiling question, and §6's item 4 is where it belongs.
 
 ### 4d. The rescale costs accuracy only through truncation — `rescale_cost()`
 
@@ -362,9 +403,11 @@ list was pessimism. And at 34 the block-scaled PE sits below both `array_layer`
 (42) and `tile_seq` (43), so it does not touch the critical path.
 
 **So the block scale costs: no accuracy** (>=12 fractional bits, §4d), **no
-state** (two accumulators, §4e), **no cycles and no depth** (§4f). What remains
-is §4c's structural tension — microscaling wants a short block, the systolic
-array wants a long one — and that is a tiling question, not a PE one.
+state** (two accumulators, §4e), **no cycles and no depth** (§4f), and **no
+block-length penalty** (§4c, where the 4.49x it originally claimed is
+retracted by RTL). The block scale is now fully costed and it is cheap on every
+axis measured.
+
 ## 5. What this does NOT decide
 
 - **Whether 4-bit is worth it.** The L2 argument says it makes R=2 affordable
@@ -380,9 +423,11 @@ array wants a long one — and that is a tiling question, not a PE one.
 - ~~What the block scale costs (§4b)~~ — **settled, and it is cheap.** No
   accuracy cost given ≥12 fractional bits (§4d), two accumulators rather than
   80 (§4e), and neither cycles nor depth once pipelined (§4f: 34 levels, below
-  `array_layer`'s 42). What it does *not* fix is §4c's tiling tension.
-- **What block length is right (§4c).** Microscaling wants 32, the systolic
-  skew wants 256, and the gap between them is 4.49x in cycles.
+  `array_layer`'s 42).
+- ~~What block length is right (§4c)~~ — **asked the wrong question.** There is
+  no skew-vs-block-length trade: RTL measures a k-block's marginal cost as
+  `K_BLOCK`, and `make cycles` shows block-32 slightly *faster* than block-256
+  at every shape. Block length is an accuracy choice, free to be 32.
 
 ## 6. Recommended order of work, if this is picked up
 
@@ -396,16 +441,16 @@ array wants a long one — and that is a tiling question, not a PE one.
 4. **Only then** the mesh and the feeder, whose changes are mechanical once the
    PE is settled.
 5. ~~Resolve the block scale (§4b)~~ — **done.** §4d (order free, ≥12 fractional
-   bits), §4e (two accumulators, not 80), §4f (no cycles; pipelined depth 34).
-   The one thing the block scale does still impose is §4c's tiling tension:
-   4.49x in cycles for block-32 vs block-256, which the mesh and feeder section
-   has to reconcile.
+   bits), §4e (two accumulators, not 80), §4f (no cycles; pipelined depth 34),
+   and §4c retracted (no block-length penalty to reconcile).
 
 **The next real piece of work is item 4**: the mesh and the feeder for the FP4
-datapath. The PE is settled, so those changes are mechanical — a nibble-packed
-feeder word and a decoded-operand mesh — but the *block length* question (§4c)
-has to be answered at the same time, because a block-32 tile is 10x more tiles
-than a block-256 one and the tiling decides how much skew the layer pays.
+datapath. The PE is settled and §4c removed the block-length question from the
+critical path, so what is left is mechanical — a nibble-packed feeder word
+(two codes per byte changes the read mux, §2) and a decoded-operand mesh
+(`[7:0]` lanes become `[3:0]`). The one genuinely open choice there is whether
+the feeder packs nibbles or widens words to hold one code each, and that is a
+bandwidth-vs-mux question the existing `LD_WAYS` machinery already frames.
 
 Step 2 turned out not to kill the path, which was the point of doing it first:
 the cost of finding out was an afternoon of numpy, and the alternative was a
