@@ -269,6 +269,14 @@ L2. Precision moves the same number: 4-bit weights halve the rate, so a split
 is affordable only once the operands are narrower. **Precision and split depth
 are coupled through the port**, which the option tables did not say.
 
+**With the MX block exponent counted this is 80.8%, not 76.0%** — see
+`docs/hbm4-design-point.md` §1e and `make fp4-l2`. The exponent is 0.25
+bits/element and must be stored (it cannot be derived: `make fp4-exp-ded`
+proves two blocks a power of two apart quantise to identical codes). 80.8% is
+still under 100%, so R=2 remains buildable at 4-bit -- but it is not the same
+headroom int8 R=1 has.
+
+
 DRAM is not the wall — 8.2 TB/s is 5,467 B/cycle, above every row.
 
 ## 8. Where this leaves the chain

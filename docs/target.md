@@ -150,6 +150,13 @@ an A100's L2 density — so R=2 is not buildable in int8 at this design point.**
 That is a change to the previous conclusion, which held R=2 to be "tight but
 feasible" on the halved numbers.
 
+**4-bit moves this to 80.8%, not 76.0%.** The estimate that 4-bit + R=2 lands at
+int8-R=1's headroom counts weight bits only; an MX block also needs a stored
+exponent, 0.25 bits/element. It cannot be derived at the loader — `make
+fp4-exp-ded` shows two blocks a power of two apart quantise to identical codes.
+80.8% still fits, so the conclusion holds, but the margin is 4.8 points thinner
+than stated. See `docs/hbm4-design-point.md` §1e.
+
 The binding issue is not L2's port count. It is that **at batch 1 L2 buys no
 bandwidth at all** — each weight byte is read exactly once, so L2 hides latency
 and amplifies nothing. That is why the tok/s number is pinned to DRAM bandwidth
