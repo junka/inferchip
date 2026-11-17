@@ -159,6 +159,12 @@ module fp4_layer #(
     // place on every segment, which shows up as an all-zero result rather than
     // a small error.
     localparam int MB_STEPS = M_BLOCK / R_SPLIT;
+    // MASKED, NOT A PART-SELECT. `t_cycle[MB_LOG2-1:0]` is illegal when
+    // MB_STEPS==1 (MB_LOG2 becomes 0, so the range is [-1:0]) -- which is
+    // exactly R_SPLIT=4 with M_BLOCK=4, one microscaling block per step. The
+    // mask form needs no special case: MB_STEPS-1 is 0 there, so every step is
+    // a boundary, which is the correct semantics (a step delivers R indices and
+    // R == M_BLOCK means one whole block per step).
     localparam int MB_LOG2 = (MB_STEPS <= 1) ? 0 : $clog2(MB_STEPS);
     // Same geometry as tile_sram's SEG, so a config mismatch is an
     // elaboration error rather than a wrong number.
@@ -202,8 +208,7 @@ module fp4_layer #(
     // So the boundary is qualified by the step that ADVANCES t_cycle: at
     // t_cycle==0 block_edge is true for the step that moves to 1, and only
     // that step sees it.
-    wire at_boundary = (MB_STEPS <= 1) ? 1'b1
-                                     : (t_cycle[MB_LOG2-1:0] == {MB_LOG2{1'b0}});
+    wire at_boundary = ((t_cycle & (MB_STEPS - 1)) == 0);
     wire block_edge = at_boundary && step_en;
     wire clear_w = busy && block_edge;
     // start is the FIRST boundary of the reduction only. t_cycle < M_BLOCK is
