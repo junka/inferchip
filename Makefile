@@ -1,7 +1,7 @@
 PY ?= python3
 PYTEST ?= $(PY) -m pytest
 
-.PHONY: help budget area power cycles cycles-check edge-check sram-check timing sram-audit cache chain devmem capacity tps compete soc ladder hbm4 buy dp prefill gemv tma next accuracy synth synth-sky130 sim sim-tile sim-layer sim-reduce sim-gemv sim-gemv-e2e sim-ldways sim-abroadcast sim-multi sim-loader sim-chain sim-tiles sim-cache sim-cached sim-vl sim-vl-128 sim-fp4-pe sim-fp4-block sim-all json test lint clean
+.PHONY: help budget area power cycles cycles-check edge-check sram-check timing sram-audit cache chain devmem capacity tps compete soc ladder hbm4 buy dp prefill gemv tma next accuracy synth synth-sky130 sim sim-tile sim-layer sim-reduce sim-gemv sim-gemv-e2e sim-ldways sim-abroadcast sim-multi sim-loader sim-chain sim-tiles sim-cache sim-cached sim-vl sim-vl-128 sim-fp4-pe sim-fp4-block sim-fp4-array sim-all json test lint clean
 
 help:
 	@echo "infchip — stage 0 (model + spec)"
@@ -50,6 +50,7 @@ help:
 	@echo "  make gemv-b3  S=128 GEMV on b3 (needs 62 GB to verilate)"
 	@echo "  make sim-fp4-pe  FP4 e2m1 PE, bit-exact against precision.py"
 	@echo "  make sim-fp4-block  the block boundary: does the rescale cost cycles?"
+	@echo "  make sim-fp4-array  the FP4 mesh: skew + per-operand block exponents"
 	@echo "  make sim-vl   Verilator C++ bench (S=8, scales to 128)"
 	@echo "  make sim-all  all RTL testbenches"
 	@echo "  make json     both reports, plus machine-readable JSON"
@@ -111,6 +112,21 @@ sim-fp4-block:
 	TOP=fp4_pe_block TEST_MODULE=test_fp4_pe_block F_BITS=8 $(PY) sim/run_sim.py
 	TOP=fp4_pe_block TEST_MODULE=test_fp4_pe_block F_BITS=12 $(PY) sim/run_sim.py
 	TOP=fp4_pe_block TEST_MODULE=test_fp4_pe_block F_BITS=16 $(PY) sim/run_sim.py
+
+# The whole FP4 mesh: the first bench where SKEW meets BLOCK SCALING.
+#
+# It is also the reason the block exponent travels the mesh rather than being
+# broadcast. At S=128 the skew is 2S-2 = 254 cycles -- eight microscaling
+# blocks -- so PE(0,0) is seven blocks ahead of PE(127,127) and a broadcast
+# exponent is simply wrong.
+#
+# Three sizes on purpose: S=4 passes a bug that S=8 exposes, so a single size
+# is not a test. (Found exactly that: b_exp_v was a wire while b_v was a
+# register, so B's exponent arrived r cycles early.)
+sim-fp4-array:
+	TOP=fp4_array TEST_MODULE=test_fp4_array ARRAY_S=4 F_BITS=12 $(PY) sim/run_sim.py
+	TOP=fp4_array TEST_MODULE=test_fp4_array ARRAY_S=8 F_BITS=12 $(PY) sim/run_sim.py
+	TOP=fp4_array TEST_MODULE=test_fp4_array ARRAY_S=16 F_BITS=12 $(PY) sim/run_sim.py
 
 # The whole GEMV chain, one output row instead of S rows.
 sim-gemv-e2e:

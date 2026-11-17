@@ -64,6 +64,9 @@ module fp4_pe_block #(
     output reg  [3:0]              a_out,
     output reg  [3:0]              b_out,
     output reg                     clear_out,
+    // start must travel the SAME path as clear, for the same reason: it is
+    // meaningful only where the boundary it qualifies arrives.
+    output reg                     start_out,
     output reg  signed [W_SCALE-1:0] scale_out,
     output wire signed [W_ACC-1:0] acc_out      // the finished row total
 );
@@ -177,6 +180,7 @@ module fp4_pe_block #(
             a_out     <= 4'd0;
             b_out     <= 4'd0;
             clear_out <= 1'b0;
+            start_out <= 1'b0;
             scale_out <= {W_SCALE{1'b0}};
             acc_blk   <= {W_ACC{1'b0}};
             acc_row   <= {W_ACC{1'b0}};
@@ -192,6 +196,7 @@ module fp4_pe_block #(
             a_out     <= a_in;
             b_out     <= b_in;
             clear_out <= clear_in;
+            start_out <= start_in;
             scale_out <= scale_exp;
 
             // ---- stage 1: at the boundary, capture the finished block -------

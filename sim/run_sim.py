@@ -44,7 +44,8 @@ def main() -> int:
                str(ROOT / "rtl/l2_cache.sv"),
                str(ROOT / "rtl/l2_chain_cached.sv"),
                str(ROOT / "rtl/fp4_pe.sv"),
-               str(ROOT / "rtl/fp4_pe_block.sv")]
+               str(ROOT / "rtl/fp4_pe_block.sv"),
+               str(ROOT / "rtl/fp4_array.sv")]
     top = os.environ.get("TOP", "sys_array")
     kblock = int(os.environ.get("K_BLOCK", "16"))
     build_dir = ROOT / "sim" / "build" / f"{top}_s{side}"
@@ -54,6 +55,8 @@ def main() -> int:
     # fp4_pe is a single PE: it has W_ACC but no S, so the array-wide default
     # would be an elaboration error rather than a harmless extra parameter.
     params = {} if top in ("fp4_pe", "fp4_pe_block") else {"S": side}
+    if top == "fp4_array":
+        params["F_BITS"] = int(os.environ.get("F_BITS", "12"))
     if top not in ("tile_sram", "a_broadcast", "l2_loader", "l2_cache", "l2_chain_cached"):
         params["W_ACC"] = 32
     if top in ("array_tile", "array_layer", "tile_sram", "multi_array"):

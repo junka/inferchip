@@ -408,6 +408,43 @@ block-length penalty** (§4c, where the 4.49x it originally claimed is
 retracted by RTL). The block scale is now fully costed and it is cheap on every
 axis measured.
 
+### 4g. The feeder packs nibbles, and it is free
+
+§2 listed "nibbles pack 2 per byte, which changes the read mux" as a thing that
+breaks. Measured three ways, it is not a cost — it is the cheapest win in the
+4-bit project.
+
+**Depth: identical.** A 4-bit-lane select and an 8-bit-lane select over the same
+port width both measure **4 levels** (Yosys `ltp`, generic gates). Extracting a
+nibble is *wiring*, not logic, so the "read mux" §2 feared does not exist.
+
+**Capacity: halves the weight buffer.** At the design point
+(`act_bits=8, weight_bits=4`, S=128, `K_BLOCK=256`, 3 buffers):
+
+| layout | A | B | total | of 256 KB |
+|---|---|---|---|---|
+| one code per byte | 96 KB | 96 KB | 192 KB | 75% |
+| nibble packed | 96 KB | **48 KB** | **144 KB** | **56%** |
+
+**And it buys k-indices for free.** `tile_sram`'s load port is
+`8*S*LD_WAYS` **bits**. At 4-bit payload the same wire carries **twice** the
+k-indices per cycle — `LD_WAYS` doubles without widening anything. Feeding that
+through `cycles.py`'s `first_fill = tiles * k_blk/ways`:
+
+| shape | ways=1 | ways=2 | gain |
+|---|---|---|---|
+| 128x2560x128 | 3199 | 3071 | 4.0% |
+| 128x11008x512 | 46588 | 46076 | 1.1% |
+| 128x16384x4096 | 544736 | 540640 | 0.75% |
+
+The gain is modest — `first_fill` is a small term at realistic shapes — but it
+is a **free** doubling, and it stacks with §4c's finding that block-32 has no
+cycle penalty: the FP4 path can have short blocks *and* a wide load port.
+
+**The one thing to be careful about** is that the A side is int8 in the design
+point, so only the **B (weight) ports** pack. A packs only if activations go to
+FP8/FP4, which `precision.py` supports but the design point does not use.
+
 ## 5. What this does NOT decide
 
 - **Whether 4-bit is worth it.** The L2 argument says it makes R=2 affordable
