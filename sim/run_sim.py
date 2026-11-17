@@ -65,6 +65,7 @@ def main() -> int:
         params["N_KB"] = int(os.environ.get("N_KB", "3"))
         params["R_SPLIT"] = int(os.environ.get("R_SPLIT", "1"))
     if top == "tile_sram":
+        params["DATA_W"] = int(os.environ.get("DATA_W", "8"))
         params["N_KB"] = int(os.environ.get("N_KB", "1"))
         params["DEMAND_BYTES"] = int(os.environ.get("DEMAND_BYTES", "0"))
         params["PORT_BYTES"] = int(os.environ.get("PORT_BYTES", "64"))

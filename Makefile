@@ -1,7 +1,7 @@
 PY ?= python3
 PYTEST ?= $(PY) -m pytest
 
-.PHONY: help budget area power cycles cycles-check edge-check sram-check timing sram-audit cache chain devmem capacity tps compete soc ladder hbm4 buy dp prefill gemv tma next accuracy synth synth-sky130 sim sim-tile sim-layer sim-reduce sim-gemv sim-gemv-e2e sim-ldways sim-abroadcast sim-multi sim-loader sim-chain sim-tiles sim-cache sim-cached sim-vl sim-vl-128 sim-fp4-pe sim-fp4-block sim-fp4-array sim-all json test lint clean
+.PHONY: help budget area power cycles cycles-check edge-check sram-check timing sram-audit cache chain devmem capacity tps compete soc ladder hbm4 buy dp prefill gemv tma next accuracy synth synth-sky130 sim sim-tile sim-layer sim-reduce sim-gemv sim-gemv-e2e sim-ldways sim-abroadcast sim-multi sim-loader sim-chain sim-tiles sim-cache sim-cached sim-vl sim-vl-128 sim-fp4-pe sim-fp4-block sim-fp4-array sim-fp4-sram sim-all json test lint clean
 
 help:
 	@echo "infchip — stage 0 (model + spec)"
@@ -51,6 +51,7 @@ help:
 	@echo "  make sim-fp4-pe  FP4 e2m1 PE, bit-exact against precision.py"
 	@echo "  make sim-fp4-block  the block boundary: does the rescale cost cycles?"
 	@echo "  make sim-fp4-array  the FP4 mesh: skew + per-operand block exponents"
+	@echo "  make sim-fp4-sram  the FP4 feeder port: nibble-packed words"
 	@echo "  make sim-vl   Verilator C++ bench (S=8, scales to 128)"
 	@echo "  make sim-all  all RTL testbenches"
 	@echo "  make json     both reports, plus machine-readable JSON"
@@ -127,6 +128,18 @@ sim-fp4-array:
 	TOP=fp4_array TEST_MODULE=test_fp4_array ARRAY_S=4 F_BITS=12 $(PY) sim/run_sim.py
 	TOP=fp4_array TEST_MODULE=test_fp4_array ARRAY_S=8 F_BITS=12 $(PY) sim/run_sim.py
 	TOP=fp4_array TEST_MODULE=test_fp4_array ARRAY_S=16 F_BITS=12 $(PY) sim/run_sim.py
+
+# The FP4 feeder port: a word holds 2*LD_WAYS four-bit codes, not LD_WAYS bytes.
+#
+# Every other bench runs DATA_W=8 and all of them still pass after the parameter
+# went in, so the int8 path is bit-identical. This covers what those benches
+# cannot see: nibble packing, and code fidelity on the eight negative e2m1
+# codes (code 1000 is -0.0, not -8 as two's complement would read it).
+sim-fp4-sram:
+	TOP=tile_sram TEST_MODULE=test_tile_sram_fp4 ARRAY_S=4 K_BLOCK=16 N_KB=1 LD_WAYS=2 DATA_W=4 $(PY) sim/run_sim.py
+	TOP=tile_sram TEST_MODULE=test_tile_sram_fp4 ARRAY_S=4 K_BLOCK=16 N_KB=1 LD_WAYS=1 DATA_W=4 $(PY) sim/run_sim.py
+	TOP=tile_sram TEST_MODULE=test_tile_sram_fp4 ARRAY_S=8 K_BLOCK=16 N_KB=1 LD_WAYS=2 DATA_W=4 $(PY) sim/run_sim.py
+	TOP=tile_sram TEST_MODULE=test_tile_sram_fp4 ARRAY_S=4 K_BLOCK=32 N_KB=1 LD_WAYS=2 DATA_W=4 $(PY) sim/run_sim.py
 
 # The whole GEMV chain, one output row instead of S rows.
 sim-gemv-e2e:

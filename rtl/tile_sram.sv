@@ -80,19 +80,32 @@ module tile_sram #(
     //
     // READY_CHECK=0 keeps the old behaviour bit-for-bit (every buffer assumed
     // ready), so no existing bench or parameterisation changes.
-    parameter int READY_CHECK  = 0
+    parameter int READY_CHECK  = 0,
+    // ---- element width ---------------------------------------------------
+    // Bits per stored operand element. 8 is the int8 datapath and is the
+    // default, so every existing instantiation is bit-identical.
+    //
+    // DATA_W=4 is the FP4 e2m1 code (sign in bit 3). The storage was already
+    // word-addressed (WORD_W = 8*LD_WAYS), so the only thing this parameter
+    // changes is that a word holds 2*LD_WAYS codes instead of LD_WAYS bytes.
+    //
+    // docs/fp4-datapath.md §4g measured that this costs NOTHING: a 4-bit lane
+    // select synthesises to the same 4 levels of logic as an 8-bit one, because
+    // extracting a nibble is wiring rather than arithmetic. It halves the
+    // buffer and, at a fixed port width, doubles LD_WAYS for free.
+    parameter int DATA_W      = 8
 ) (
     input  wire                  clk,
     input  wire                  rst_n,
 
-    // ---- wide load port: LD_WAYS * S bytes per cycle ----------------------
+    // ---- wide load port: LD_WAYS * S elements per cycle -------------------
     // `ld_k` is the FIRST reduction index of this cycle; the remaining
-    // LD_WAYS-1 indices follow consecutively and arrive in the higher bytes of
-    // each port: byte lane (w*S + i) carries index ld_k+w for bank i.
+    // LD_WAYS-1 indices follow consecutively and arrive in the higher element
+    // lanes of each port: lane (w*S + i) carries index ld_k+w for bank i.
     input  wire                  ld_en,
     input  wire [AW-1:0]         ld_k,        // first index within the k-block
-    input  wire signed [8*S*LD_WAYS-1:0] ld_a_data,  // A[0..S-1][k+w]
-    input  wire signed [8*S*LD_WAYS-1:0] ld_b_data,  // B[k+w][0..S-1]
+    input  wire [DATA_W*S*LD_WAYS-1:0] ld_a_data,  // A[0..S-1][k+w]
+    input  wire [DATA_W*S*LD_WAYS-1:0] ld_b_data,  // B[k+w][0..S-1]
     input  wire [1:0]            ld_buf_sel,  // buffer to write
     // One bit per buffer: that buffer holds a COMPLETE k-block. Ignored unless
     // READY_CHECK=1. The loader raises a bit when it finishes a k-block and
@@ -111,11 +124,19 @@ module tile_sram #(
     output reg  [15:0]           t_cycle,     // supplied steps since start
 
     // ---- skewed operands to the array ------------------------------------
-    // A: one byte per array row (R_SPLIT of them carry data in GEMV mode).
-    // B: R_SPLIT segments of S columns each. With R_SPLIT=1 this is 8*S, so
-    //    the port width is unchanged for every existing user.
-    output wire signed [8*S-1:0]              a_out_packed,
-    output wire signed [8*S*R_SPLIT-1:0]      b_out_packed,
+    // A: one element per array row (R_SPLIT of them carry data in GEMV mode).
+    // B: R_SPLIT segments of S columns each. With DATA_W=8, R_SPLIT=1 this is
+    //    8*S, so the port width is unchanged for every existing user.
+    // Raw codes, one DATA_W lane per row/column, declared `signed` to match
+    // mac_pe / a_broadcast and keep every existing connection bit-identical.
+    //
+    // NOTE FOR THE FP4 USER: e2m1 is sign-MAGNITUDE, so this lane holds
+    // (sign, magnitude) pairs, not two's complement. Code 1000 is -0.0, not -8
+    // -- fp4_pe's decode table gives zero for it. Nothing in this block does
+    // arithmetic on the lane, so the distinction costs nothing here, but
+    // anything downstream that treated an output as an integer would be wrong.
+    output wire signed [DATA_W*S-1:0]         a_out_packed,
+    output wire signed [DATA_W*S*R_SPLIT-1:0] b_out_packed,
 
     // ---- bandwidth counters (for measurement, not for control) -----------
     output wire [31:0]           sram_steps,
@@ -160,7 +181,7 @@ module tile_sram #(
     // Wide words move that cost from the bit array (S*K_BLOCK bits) to the
     // read path (S byte-muxes). At S=128, K_BLOCK=256 that is 128 muxes
     // against 196,608 stored bits -- a rounding error either way.
-    localparam int WORD_W = 8 * LD_WAYS;
+    localparam int WORD_W = DATA_W * LD_WAYS;
     // Byte position inside a word is `addr & (LD_WAYS-1)` and the word index is
     // `addr >> SHIFT`. Written this way rather than with a conditional
     // part-select so LD_WAYS=1 degenerates cleanly: the mask becomes 0 (byte 0
@@ -209,8 +230,10 @@ module tile_sram #(
             wire [WORD_W-1:0] aw;
             wire [WORD_W-1:0] bw;
             for (w = 0; w < LD_WAYS; w = w + 1) begin : G_PACK
-                assign aw[8*w +: 8] = ld_a_data[8*(w*S + bank) +: 8];
-                assign bw[8*w +: 8] = ld_b_data[8*(w*S + bank) +: 8];
+                assign aw[DATA_W*w +: DATA_W] =
+                    ld_a_data[DATA_W*(w*S + bank) +: DATA_W];
+                assign bw[DATA_W*w +: DATA_W] =
+                    ld_b_data[DATA_W*(w*S + bank) +: DATA_W];
             end
             wire [WW-1:0] wa = ld_k[KW-1:0] >> $clog2(LD_WAYS);
             always @(posedge clk) begin
@@ -448,8 +471,8 @@ module tile_sram #(
                 wire         same_kb;
                 wire [1:0]   bidx;
                 wire [KW-1:0] addr;
-                wire signed [7:0] a_val;
-                wire signed [7:0] b_val;
+                wire [DATA_W-1:0] a_val;
+                wire [DATA_W-1:0] b_val;
 
                 // Out of range in either direction: before the first index, or
                 // past the last one (gi >= N_KB*K_BLOCK). Both must emit zero,
@@ -472,11 +495,13 @@ module tile_sram #(
                 wire [WORD_W-1:0] bw = (bidx == 2'd0) ? b_m0[j * WDEPTH + waddr] :
                                        (bidx == 2'd1) ? b_m1[j * WDEPTH + waddr] :
                                                         b_m2[j * WDEPTH + waddr];
-                assign a_val = aw[8*bpos +: 8];
-                assign b_val = bw[8*bpos +: 8];
+                assign a_val = aw[DATA_W*bpos +: DATA_W];
+                assign b_val = bw[DATA_W*bpos +: DATA_W];
 
-                assign a_out_packed[8*j +: 8] = neg ? 8'sd0 : a_val;
-                assign b_out_packed[8*j +: 8] = neg ? 8'sd0 : b_val;
+                assign a_out_packed[DATA_W*j +: DATA_W] =
+                    neg ? {DATA_W{1'b0}} : a_val;
+                assign b_out_packed[DATA_W*j +: DATA_W] =
+                    neg ? {DATA_W{1'b0}} : b_val;
             end
         end else begin : G_GEMV
             // ---- K split across segments ---------------------------------
@@ -498,7 +523,7 @@ module tile_sram #(
             for (j = 0; j < S; j = j + 1) begin : G_READ
                 wire              in_range;
                 wire [KW-1:0]     addr;
-                wire signed [7:0] a_val;
+                wire [DATA_W-1:0] a_val;
 
                 assign addr     = addr_idx + j * SEG;
                 assign in_range = (j < R_SPLIT) && (gk < N_KB * SEG);
@@ -508,9 +533,10 @@ module tile_sram #(
                 wire [WORD_W-1:0] aw = (buf_idx == 2'd0) ? a_m0[waddr] :
                                        (buf_idx == 2'd1) ? a_m1[waddr] :
                                                            a_m2[waddr];
-                assign a_val = aw[8*bpos +: 8];
+                assign a_val = aw[DATA_W*bpos +: DATA_W];
 
-                assign a_out_packed[8*j +: 8] = in_range ? a_val : 8'sd0;
+                assign a_out_packed[DATA_W*j +: DATA_W] =
+                    in_range ? a_val : {DATA_W{1'b0}};
             end
 
             // B lanes: R_SPLIT segments x S columns, flattened as
@@ -520,7 +546,7 @@ module tile_sram #(
                     for (gb = 0; gb < S; gb = gb + 1) begin : G_COL
                         wire              in_range;
                         wire [KW-1:0]     addr;
-                        wire signed [7:0] b_val;
+                        wire [DATA_W-1:0] b_val;
 
                         assign addr     = addr_idx + j * SEG;
                         assign in_range = (gk < N_KB * SEG);
@@ -531,10 +557,10 @@ module tile_sram #(
                             (buf_idx == 2'd0) ? b_m0[gb * WDEPTH + waddr] :
                             (buf_idx == 2'd1) ? b_m1[gb * WDEPTH + waddr] :
                                                 b_m2[gb * WDEPTH + waddr];
-                        assign b_val = bw[8*bpos +: 8];
+                        assign b_val = bw[DATA_W*bpos +: DATA_W];
 
-                        assign b_out_packed[8*(j*S + gb) +: 8] =
-                            in_range ? b_val : 8'sd0;
+                        assign b_out_packed[DATA_W*(j*S + gb) +: DATA_W] =
+                            in_range ? b_val : {DATA_W{1'b0}};
                     end
                 end
             end
