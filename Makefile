@@ -1,7 +1,7 @@
 PY ?= python3
 PYTEST ?= $(PY) -m pytest
 
-.PHONY: help budget area power cycles cycles-check edge-check sram-check timing sram-audit cache chain devmem capacity tps compete soc ladder hbm4 buy dp prefill gemv tma next accuracy fp4-scale fp4-exp synth synth-sky130 sim sim-tile sim-layer sim-reduce sim-gemv sim-gemv-e2e sim-ldways sim-abroadcast sim-multi sim-loader sim-chain sim-tiles sim-cache sim-cached sim-vl sim-vl-128 sim-fp4-pe sim-fp4-block sim-fp4-array sim-fp4-sram sim-all json test lint clean
+.PHONY: help budget area power cycles cycles-check edge-check sram-check timing sram-audit cache chain devmem capacity tps compete soc ladder hbm4 buy dp prefill gemv tma next accuracy fp4-scale fp4-exp fp4-l2 synth synth-sky130 sim sim-tile sim-layer sim-reduce sim-gemv sim-gemv-e2e sim-ldways sim-abroadcast sim-multi sim-loader sim-chain sim-tiles sim-cache sim-cached sim-vl sim-vl-128 sim-fp4-pe sim-fp4-block sim-fp4-array sim-fp4-sram sim-all json test lint clean
 
 help:
 	@echo "infchip — stage 0 (model + spec)"
@@ -33,6 +33,7 @@ help:
 	@echo "  make accuracy does 4-bit hold? quantised GEMM vs the exact one"
 	@echo "  make fp4-scale how the FP4 block exponent reaches the array"
 	@echo "  make fp4-exp   does the block exponent really need 8 bits?"
+	@echo "  make fp4-l2    does FP4 still buy §1e's L2 rate, with the exponent?"
 	@echo "  make synth    Yosys synthesis: cell counts, MAC-area check"
 	@echo "  make synth-sky130  same, with real Sky130 cell areas"
 	@echo "  make sim      systolic-array RTL testbench (S=8)"
@@ -371,6 +372,12 @@ fp4-scale:
 # steals 2 steps per block or 1. Measured on the synthetic proxy only.
 fp4-exp:
 	$(PY) -m model.fp4_exp_bits
+
+# Re-runs hbm4-design-point.md §1e with the MX block exponent counted. That
+# section is where 4-bit enters the design, and its arithmetic is weight-bits
+# only -- so this is a check on the premise, not a new design.
+fp4-l2:
+	$(PY) -m model.fp4_l2_rate
 
 # Yosys synthesis: generic cell/transistor counts for a PE and small arrays.
 # Gives an independent estimate of area_power.mac_um2 (the largest cost term).

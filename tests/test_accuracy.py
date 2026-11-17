@@ -401,3 +401,41 @@ def test_block_exponent_span_moves_with_outlier_strength():
     # Even at 1000x the span stays inside 4 bits -- that is what makes the
     # finding robust enough to report at all.
     assert spans[-1] <= 16
+
+
+def test_fp4_l2_rate_reproduces_the_design_point_baseline():
+    """The check must reproduce §1e's 76% and 152% before anything it adds counts.
+
+    Packaging this as a model rather than a scratch calculation exists so
+    this assertion can exist: if the density line or the baseline ever drift, the
+    new number (80.8%) would be wrong in a way nobody would notice. Anchoring
+    on the two published points is what makes the fourth row trustworthy.
+    """
+    from model.fp4_l2_rate import SCHEMES
+
+    i8r1, i8r2 = SCHEMES[0], SCHEMES[1]
+    assert abs(i8r1.pct_of_density - 76.0) < 0.05
+    assert abs(i8r2.pct_of_density - 152.0) < 0.1
+
+
+def test_fp4_exponent_cost_is_real_but_does_not_flip_the_decision():
+    """The exponent widens the L2 rate -- but FP4 + R=2 still fits and int8 doesn't.
+
+    Both halves matter. A model that only showed the 80.8% would look like a
+    problem; one that only showed "FP4 fits" would hide that §1e's 76.0% is
+    4.00-bit arithmetic.
+    """
+    from model.fp4_l2_rate import SCHEMES
+
+    free, real, i8r2, narrow = SCHEMES[2], SCHEMES[3], SCHEMES[1], SCHEMES[4]
+
+    # free vs real: the exponent costs something
+    assert real.bits_per_element > free.bits_per_element
+    assert real.pct_of_density > free.pct_of_density
+    assert abs(real.bits_per_element - 4.25) < 1e-12
+    assert abs(real.pct_of_density - 80.8) < 0.1
+
+    # ... but the ranking is unchanged
+    assert not i8r2.buildable
+    assert real.buildable
+    assert narrow.pct_of_density < real.pct_of_density
