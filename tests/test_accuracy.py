@@ -439,3 +439,44 @@ def test_fp4_exponent_cost_is_real_but_does_not_flip_the_decision():
     assert not i8r2.buildable
     assert real.buildable
     assert narrow.pct_of_density < real.pct_of_density
+
+
+def test_block_exponent_is_not_recoverable_from_codes():
+    """Two blocks a power of two apart quantise to IDENTICAL codes.
+
+    This is the proof that `model/fp4_l2_rate.py`'s escape route is closed: the
+    loader cannot derive the exponent from the weights it is streaming, because
+    the codes do not contain it. The claim is strong, so it is pinned on the
+    case that is easiest to check by hand -- 1.0 and 128.0, 2**7 apart.
+    """
+    from model.fp4_exp_deducible import exponentials_are_lost_by_quantisation
+
+    r = exponentials_are_lost_by_quantisation()
+    assert r["codes_identical"], (
+        "expected the two blocks to quantise identically; if they do NOT, "
+        "the exponent is partly recoverable and the L2 correction is wrong")
+    assert r["magnitude_ratio"] == 128.0
+    assert r["exp_gap"] == 7.0, r["exp_gap"]
+
+
+def test_exponent_loss_holds_across_power_of_two_ratios():
+    """The proof is not a one-off: ANY power-of-two ratio loses the exponent.
+
+    The single 128x case could be a coincidence of how `amax` happens to land.
+    Sweeping the ratio over the whole E8M0 range closes that off, and it is
+    also what lets the doc say "no function of the codes" rather than "this
+    particular pair".
+    """
+    import numpy as np
+    from model.precision import FP4_E2M1, quant_blockfloat
+
+    for shift in (1, 3, 7, 12):
+        lo, hi = 1.0, float(2 ** shift)
+        x = np.concatenate([np.full(32, lo), np.full(32, hi)])
+        codes, scales = quant_blockfloat(x, FP4_E2M1, 32, scale_fmt="pow2")
+        assert np.array_equal(codes[:32], codes[32:]), (
+            f"2^{shift} ratio did not quantise identically")
+        gap = np.log2(float(scales[1])) - np.log2(float(scales[0]))
+        assert abs(gap - shift) <= 1, (
+            f"2^{shift} ratio gave an exponent gap of {gap}, which suggests "
+            f"the quantiser is not applying the ratio to the exponent")

@@ -1,7 +1,7 @@
 PY ?= python3
 PYTEST ?= $(PY) -m pytest
 
-.PHONY: help budget area power cycles cycles-check edge-check sram-check timing sram-audit cache chain devmem capacity tps compete soc ladder hbm4 buy dp prefill gemv tma next accuracy fp4-scale fp4-exp fp4-l2 synth synth-sky130 sim sim-tile sim-layer sim-reduce sim-gemv sim-gemv-e2e sim-ldways sim-abroadcast sim-multi sim-loader sim-chain sim-tiles sim-cache sim-cached sim-vl sim-vl-128 sim-fp4-pe sim-fp4-block sim-fp4-array sim-fp4-sram sim-all json test lint clean
+.PHONY: help budget area power cycles cycles-check edge-check sram-check timing sram-audit cache chain devmem capacity tps compete soc ladder hbm4 buy dp prefill gemv tma next accuracy fp4-scale fp4-exp fp4-l2 fp4-exp-ded synth synth-sky130 sim sim-tile sim-layer sim-reduce sim-gemv sim-gemv-e2e sim-ldways sim-abroadcast sim-multi sim-loader sim-chain sim-tiles sim-cache sim-cached sim-vl sim-vl-128 sim-fp4-pe sim-fp4-block sim-fp4-array sim-fp4-sram sim-all json test lint clean
 
 help:
 	@echo "infchip — stage 0 (model + spec)"
@@ -34,6 +34,7 @@ help:
 	@echo "  make fp4-scale how the FP4 block exponent reaches the array"
 	@echo "  make fp4-exp   does the block exponent really need 8 bits?"
 	@echo "  make fp4-l2    does FP4 still buy §1e's L2 rate, with the exponent?"
+	@echo "  make fp4-exp-ded  can the loader derive the exponent? No."
 	@echo "  make synth    Yosys synthesis: cell counts, MAC-area check"
 	@echo "  make synth-sky130  same, with real Sky130 cell areas"
 	@echo "  make sim      systolic-array RTL testbench (S=8)"
@@ -378,6 +379,11 @@ fp4-exp:
 # only -- so this is a check on the premise, not a new design.
 fp4-l2:
 	$(PY) -m model.fp4_l2_rate
+
+# Is the exponent derivable by the loader? No: a power-of-two-apart pair of
+# blocks quantises to identical codes, so the exponent is not in the data.
+fp4-exp-ded:
+	$(PY) -m model.fp4_exp_deducible
 
 # Yosys synthesis: generic cell/transistor counts for a PE and small arrays.
 # Gives an independent estimate of area_power.mac_um2 (the largest cost term).
