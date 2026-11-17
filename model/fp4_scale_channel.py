@@ -60,6 +60,25 @@ def analyse(side: int = 128, block: int = 32, code_bits: int = 4,
     n_blocks_per_kblock = math.ceil(256 / block)      # K_BLOCK=256 default
     exp_state_bits = 2 * side * n_blocks_per_kblock * exp_bits
 
+    # STOLEN STEPS, NOT ONE PER BLOCK -- and this was wrong in the first version
+    # of this model, by exactly the ratio that makes the trick interesting.
+    #
+    # The `shared` channel sends exponents through the CODE wires on a step the
+    # array takes anyway. One stolen step carries `data_bytes` of payload, and a
+    # block needs `exp_bytes` of exponents. So the count is the RATIO:
+    #
+    #     stolen_steps = exp_bytes / data_bytes = exp_bits / code_bits
+    #
+    # At int8 (8-bit codes, 8-bit exponents) that is exactly 1, which is why the
+    # idea looks free. At FP4 the exponent is TWICE the code, so it needs TWO
+    # stolen steps -- 6.25% rather than 3.12%.
+    #
+    # The consequence inverts the naive intuition: FP4 halves the data, and
+    # this particular channel gets WORSE because the side-band did not shrink
+    # with it.
+    stolen_steps = exp_bytes / data_bytes          # = exp_bits / code_bits
+    shared_overhead = stolen_steps / block
+
     wide = Channel(
         "wide",
         wire_bytes=data_bytes + exp_bytes,
@@ -71,8 +90,8 @@ def analyse(side: int = 128, block: int = 32, code_bits: int = 4,
         "shared",
         wire_bytes=data_bytes,       # exponents ride the code wires
         area_kb=exp_state_bits / 8 / 1024,
-        overhead=1.0 / block,        # one stolen step per block
-        note="one exponent-only step per microscaling block",
+        overhead=shared_overhead,
+        note=f"{stolen_steps:.0f} exponent-only step(s) per block",
     )
     hold = Channel(
         "hold",
@@ -85,8 +104,11 @@ def analyse(side: int = 128, block: int = 32, code_bits: int = 4,
     return {
         "side": side,
         "block": block,
+        "code_bits": code_bits,
+        "exp_bits": exp_bits,
         "data_bytes": data_bytes,
         "exp_bytes": exp_bytes,
+        "stolen_steps": stolen_steps,
         "channels": [wide, shared, hold],
     }
 
@@ -113,19 +135,25 @@ def report(side: int = 128) -> None:
     print(f"    (the accumulator state for the same array is 128 KB, §4e)")
 
     print("\n  THE CHOICE")
-    print("  `wide` costs 3x the operand wire for a value that changes once per")
-    print("  32 steps. `shared` costs 3.1% throughput and no extra wire. `hold`")
-    print("  is not a third option -- it is `wide` with a switching saving.")
-    print("  A 3x wire is a routing and power problem that persists every cycle;")
-    print("  3.1% is a number already budgeted elsewhere in this project. So the")
-    print("  recommendation is `shared`, and the reason it is cheap is the same")
-    print("  reason §4f's rescale was cheap: the block boundary is rare.")
+    print(f"  `shared` needs {r['stolen_steps']:.0f} stolen steps per block, not one:")
+    print(f"  an {r['exp_bits']}-bit exponent is {r['exp_bits'] / r['code_bits']:.0f}x "
+          f"the {r['code_bits']}-bit code it scales, so a held-back block")
+    print("  needs that many steps of wire time. At int8 the ratio is 1 and the")
+    print("  trick looks free; at FP4 it is 2 and the cost doubles to 6.25%.")
+    print()
+    print("  That INVERTS the naive intuition -- halving the data makes this")
+    print("  channel worse, because the exponent side-band does not shrink with")
+    print("  it. The comparison to keep is against `wide`: 3x the operand wire")
+    print("  EVERY cycle, versus 6.25% of the cycles. For a 32-deep block, 6.25%")
+    print("  of 32 cycles is 2 cycles, so `shared` is still the cheaper of the")
+    print("  two -- but the margin is thinner than the first version claimed.")
 
     print("\n  WHAT THIS DOES NOT SETTLE")
-    print("  Whether a stolen step per block is even NEEDED -- if the exponent")
-    print("  range in practice fits in 4 bits, E8M0's 8 bits are wasteful and a")
-    print("  narrow wide-wire becomes competitive. That needs a measurement of")
-    print("  real block exponents, which this project does not have yet.")
+    print("  Whether the exponent needs 8 bits at all. If real block exponents")
+    print("  fit in 4, `shared` needs 1 stolen step instead of 2 and the margin")
+    print("  widens back; if they need 8, `wide` becomes more attractive as the")
+    print("  block gets shorter. That needs a measurement of real exponents,")
+    print("  which this project does not have yet.")
 
 
 if __name__ == "__main__":

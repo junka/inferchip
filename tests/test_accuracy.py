@@ -313,13 +313,17 @@ def test_scale_channel_prices_three_distinct_options():
     assert r["exp_bytes"] == 2.0 * r["data_bytes"]
     assert abs(by["wide"].wire_bytes / r["data_bytes"] - 3.0) < 1e-9
 
-    # `shared` steals one step per microscaling block.
-    assert abs(by["shared"].overhead - 1.0 / 32) < 1e-12
+    # `shared` steals exp_bits/code_bits steps per block -- TWO at FP4, not one.
+    # The first version of this model said one and understated the cost 2x; this
+    # assertion is what would have caught it.
+    assert abs(r["stolen_steps"] - r["exp_bits"] / r["code_bits"]) < 1e-12
+    assert r["stolen_steps"] == 2.0
+    assert abs(by["shared"].overhead - 2.0 / 32) < 1e-12
     assert by["wide"].overhead == 0.0
 
 
 def test_scale_channel_overhead_falls_as_the_block_grows():
-    """A longer microscaling block makes `shared` cheaper and leaves `wide` flat.
+    """A longer microscaling block makes `shared` cheaper; `wide` is flat.
 
     This is the trade the model exists to expose: the case for wide wires is a
     SHORT block, and §4d said the accuracy case is a block of ~32. So the two
@@ -331,9 +335,27 @@ def test_scale_channel_overhead_falls_as_the_block_grows():
                  for b in (16, 32, 64)]
     assert overheads == sorted(overheads, reverse=True), overheads
     for b, ov in zip((16, 32, 64), overheads):
-        assert abs(ov - 1.0 / b) < 1e-12
+        assert abs(ov - 2.0 / b) < 1e-12
 
     # Wide's cost is independent of the block length: that is the difference.
     wides = [analyse(side=128, block=b)["channels"][0].wire_bytes
              for b in (16, 32, 64)]
     assert wides[0] == wides[1] == wides[2]
+
+
+def test_scale_channel_worse_at_fp4_than_int8():
+    """Halving the data makes the SHARED channel worse, not better.
+
+    This is the counter-intuitive result and the reason the model is worth
+    having: the exponent side-band does not shrink with the codes. At int8 a
+    stolen step carries exactly the exponents one block needs (ratio 1); at FP4
+    the exponent is twice the code, so it takes two.
+    """
+    from model.fp4_scale_channel import analyse
+
+    i8 = analyse(side=128, code_bits=8)["channels"][1].overhead
+    f4 = analyse(side=128, code_bits=4)["channels"][1].overhead
+    assert i8 < f4, (i8, f4)
+    assert abs(i8 - 1.0 / 32) < 1e-12
+    assert abs(f4 - 2.0 / 32) < 1e-12
+    assert abs(f4 / i8 - 2.0) < 1e-12
