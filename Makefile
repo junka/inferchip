@@ -1,7 +1,7 @@
 PY ?= python3
 PYTEST ?= $(PY) -m pytest
 
-.PHONY: help budget area power cycles cycles-check edge-check sram-check timing sram-audit cache chain devmem capacity tps compete soc ladder hbm4 buy dp prefill gemv tma next accuracy fp4-scale fp4-exp fp4-l2 fp4-exp-ded synth synth-sky130 sim sim-tile sim-layer sim-reduce sim-gemv sim-gemv-e2e sim-ldways sim-abroadcast sim-multi sim-loader sim-chain sim-tiles sim-cache sim-cached sim-vl sim-vl-128 sim-fp4-pe sim-fp4-block sim-fp4-array sim-fp4-sram sim-fp4-layer sim-all json test lint clean
+.PHONY: help budget area power cycles cycles-check edge-check sram-check timing sram-audit cache chain devmem capacity tps compete soc ladder hbm4 buy dp prefill gemv tma next accuracy fp4-scale fp4-exp fp4-l2 fp4-exp-ded synth synth-sky130 sim sim-tile sim-layer sim-reduce sim-gemv sim-gemv-e2e sim-ldways sim-abroadcast sim-multi sim-loader sim-chain sim-tiles sim-cache sim-cached sim-vl sim-vl-128 sim-fp4-pe sim-fp4-block sim-fp4-array sim-fp4-sram sim-fp4-layer sim-fp4-gemv sim-all json test lint clean
 
 help:
 	@echo "infchip — stage 0 (model + spec)"
@@ -57,6 +57,7 @@ help:
 	@echo "  make sim-fp4-array  the FP4 mesh: skew + per-operand block exponents"
 	@echo "  make sim-fp4-sram  the FP4 feeder port: nibble-packed words"
 	@echo "  make sim-fp4-layer the FP4 reduction end to end: feeder -> mesh -> drain"
+	@echo "  make sim-fp4-gemv the FP4 mesh in GEMV mode: R disjoint k-chunks"
 	@echo "  make sim-vl   Verilator C++ bench (S=8, scales to 128)"
 	@echo "  make sim-all  all RTL testbenches"
 	@echo "  make json     both reports, plus machine-readable JSON"
@@ -129,6 +130,23 @@ sim-fp4-block:
 # Three sizes on purpose: S=4 passes a bug that S=8 exposes, so a single size
 # is not a test. (Found exactly that: b_exp_v was a wire while b_v was a
 # register, so B's exponent arrived r cycles early.)
+# The FP4 mesh in GEMV mode: R rows hold DISJOINT k-chunks of one output row.
+#
+# This is the mode the 4-bit project exists for -- hbm4-design-point §1e: R=2
+# doubles the array ceiling and was affordable only once the weights halved. So
+# it is the mode that most needs a bench.
+#
+# A separate file from the GEMM benches because the two drive OPPOSITE shapes:
+# GEMM gives each row its own A and flows it right, GEMV broadcasts one A across
+# a segment's columns. Driving one at the other produces a confident wrong
+# answer, and the GEMM file's three tests reported exactly that until they were
+# gated off.
+sim-fp4-gemv:
+	TOP=fp4_array TEST_MODULE=test_fp4_array_gemv ARRAY_S=4 R_SPLIT=2 F_BITS=12 $(PY) sim/run_sim.py
+	TOP=fp4_array TEST_MODULE=test_fp4_array_gemv ARRAY_S=8 R_SPLIT=2 F_BITS=12 $(PY) sim/run_sim.py
+	TOP=fp4_array TEST_MODULE=test_fp4_array_gemv ARRAY_S=4 R_SPLIT=4 F_BITS=12 $(PY) sim/run_sim.py
+	TOP=fp4_array TEST_MODULE=test_fp4_array_gemv ARRAY_S=8 R_SPLIT=4 F_BITS=12 $(PY) sim/run_sim.py
+
 sim-fp4-array:
 	TOP=fp4_array TEST_MODULE=test_fp4_array ARRAY_S=4 F_BITS=12 $(PY) sim/run_sim.py
 	TOP=fp4_array TEST_MODULE=test_fp4_array ARRAY_S=8 F_BITS=12 $(PY) sim/run_sim.py

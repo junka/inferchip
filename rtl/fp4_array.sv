@@ -46,7 +46,17 @@ module fp4_array #(
     parameter int S      = 8,
     parameter int W_ACC  = 32,
     parameter int F_BITS = 12,   // >=12 per docs/fp4-datapath.md §4d
-    parameter int W_SCALE = 8    // signed E8M0 exponent
+    parameter int W_SCALE = 8,   // signed E8M0 exponent
+    // GEMV: split the reduction across the first R_SPLIT rows, one
+    // contiguous k-chunk per segment. R=1 is the classic skewed
+    // reduction and leaves every port unchanged.
+    //
+    // This is the same three-way change sys_array makes, and for the same
+    // reasons -- B injected per segment instead of flowing down from row 0,
+    // A broadcast across a segment's columns instead of flowing right, and
+    // clear/start injected at each segment head instead of one wavefront.
+    // See sys_array.sv for the measurements that forced each one.
+    parameter int R_SPLIT = 1
 ) (
     input  wire                          clk,
     input  wire                          rst_n,
@@ -57,12 +67,12 @@ module fp4_array #(
     // a_code_packed[4*r +: 4]. Unsigned code; the sign is bit 3 of the nibble.
     input  wire [4*S-1:0]                a_code_packed,
     // Per-column B injection: column c occupies b_code_packed[4*c +: 4].
-    input  wire [4*S-1:0]                b_code_packed,
+    input  wire [4*S*R_SPLIT-1:0]        b_code_packed,
     // Per-row A block exponent, per-column B block exponent. These are the
     // values that must arrive ALIGNED WITH THE CODE, which the driver
     // guarantees by presenting them on the same cycle.
     input  wire signed [W_SCALE*S-1:0]   a_exp_packed,
-    input  wire signed [W_SCALE*S-1:0]   b_exp_packed,
+    input  wire signed [W_SCALE*S*R_SPLIT-1:0] b_exp_packed,
     // Accumulators, row-major: C[r][c] = acc_packed[W_ACC*(r*S+c) +: W_ACC],
     // in units of 2**-F_BITS.
     output wire signed [W_ACC*S*S-1:0]   acc_packed
@@ -104,6 +114,15 @@ module fp4_array #(
                 if (c == 0) begin : G_A_EDGE
                     assign a_pe_in     = a_code_packed[4*r +: 4];
                     assign a_exp_pe_in = a_exp_packed[W_SCALE*r +: W_SCALE];
+                end else if (R_SPLIT > 1 && r < R_SPLIT) begin : G_A_BCAST
+                    // A is ONE scalar per segment in a GEMV, needed by every
+                    // column on the same cycle. Flowing it right would cost S-1
+                    // cycles of skew and cut into the reduction (column c would
+                    // lose c MACs -- sys_array measured exactly that). The
+                    // broadcast must be gated on R_SPLIT>1: with R_SPLIT=1 it
+                    // stops row 0 flowing and breaks every GEMM result.
+                    assign a_pe_in     = a_code_packed[4*r +: 4];
+                    assign a_exp_pe_in = a_exp_packed[W_SCALE*r +: W_SCALE];
                 end else begin : G_A_FLOW
                     assign a_pe_in     = a_h[r][c-1];
                     assign a_exp_pe_in = a_exp_h[r][c-1];
@@ -112,9 +131,13 @@ module fp4_array #(
                 // ---- B code and its exponent: from the top edge -------------
                 wire [3:0] b_pe_in;
                 wire signed [W_SCALE-1:0] b_exp_pe_in;
-                if (r == 0) begin : G_B_EDGE
-                    assign b_pe_in     = b_code_packed[4*c +: 4];
-                    assign b_exp_pe_in = b_exp_packed[W_SCALE*c +: W_SCALE];
+                if (r < R_SPLIT) begin : G_B_EDGE
+                    // Each segment starts its own vertical section, so segment r
+                    // receives column c of ITS OWN b array. With R_SPLIT=1 this
+                    // is the top edge unchanged.
+                    assign b_pe_in     = b_code_packed[4*(r*S + c) +: 4];
+                    assign b_exp_pe_in =
+                        b_exp_packed[W_SCALE*(r*S + c) +: W_SCALE];
                 end else begin : G_B_FLOW
                     assign b_pe_in     = b_v[r-1][c];
                     assign b_exp_pe_in = b_exp_v[r-1][c];
@@ -133,6 +156,13 @@ module fp4_array #(
                 wire clear_pe_in;
                 wire start_pe_in;
                 if (r == 0 && c == 0) begin : G_WF_ORIGIN
+                    assign clear_pe_in = clear;
+                    assign start_pe_in = start;
+                end else if (R_SPLIT > 1 && r < R_SPLIT) begin : G_WF_SEG
+                    // In GEMV every PE of a segment produces its first product
+                    // on cycle 0, so its boundary has to arrive on cycle 0 too.
+                    // Propagating it would reach column c on cycle c and lose c
+                    // MACs.
                     assign clear_pe_in = clear;
                     assign start_pe_in = start;
                 end else if (r == 0) begin : G_WF_TOP

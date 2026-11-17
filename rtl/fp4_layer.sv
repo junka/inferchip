@@ -48,7 +48,16 @@ module fp4_layer #(
     parameter int DEMAND_BYTES = 0,
     parameter int PORT_BYTES   = 64,
     parameter int LD_WAYS      = 1,
-    parameter int READY_CHECK  = 0
+    parameter int READY_CHECK  = 0,
+    // GEMV: split the reduction across the first R_SPLIT rows, one contiguous
+    // k-chunk per segment. R=1 is the classic skewed reduction and leaves every
+    // port unchanged.
+    //
+    // This is why the 4-bit project exists at all (hbm4-design-point §1e): R=2
+    // doubles the array ceiling and was only affordable once the weights halved.
+    // It also imposes a GEOMETRY constraint the elaboration check below enforces
+    // -- see CEIL_KB_R.
+    parameter int R_SPLIT      = 1
 ) (
     input  wire                              clk,
     input  wire                              rst_n,
@@ -87,8 +96,13 @@ module fp4_layer #(
     wire [1:0]                    run_buf;
     wire [7:0]                    run_kb;
     wire [15:0]                   t_cycle;
+    // B is R_SPLIT segments wide: tile_sram presents one segment's weights per
+    // array row-group, and with R_SPLIT>1 there are R of them. Leaving this at
+    // DATA_W*S silently truncated 96 bits of B in the first R_SPLIT build --
+    // the width mismatch is a WARNING from Icarus, not an error, and only the
+    // elaboration assert above caught it.
     wire [DATA_W*S-1:0]           a_pack;
-    wire [DATA_W*S-1:0]           b_pack;
+    wire [DATA_W*S*R_SPLIT-1:0]   b_pack;
     wire signed [W_ACC*S*S-1:0]   acc_packed;
 
     // ---- feeder -----------------------------------------------------------
@@ -97,7 +111,7 @@ module fp4_layer #(
     tile_sram #(.S(S), .K_BLOCK(K_BLOCK), .N_KB(N_KB), .N_BUF(3), .AW(AW),
                 .DEMAND_BYTES(DEMAND_BYTES), .PORT_BYTES(PORT_BYTES),
                 .LD_WAYS(LD_WAYS), .READY_CHECK(READY_CHECK),
-                .DATA_W(DATA_W)) u_feed (
+                .R_SPLIT(R_SPLIT), .DATA_W(DATA_W)) u_feed (
         .clk         (clk),
         .rst_n       (rst_n),
         .ld_en       (ld_en),
@@ -137,6 +151,9 @@ module fp4_layer #(
     // M_BLOCK is a parameter, not hard-wired 32, because §4c showed block
     // length has no cycle cost -- so it is an accuracy knob and nothing else.
     localparam int MB_LOG2 = (M_BLOCK <= 1) ? 0 : $clog2(M_BLOCK);
+    // Same geometry as tile_sram's SEG, so a config mismatch is an
+    // elaboration error rather than a wrong number.
+    localparam int CEIL_KB_R = (K_BLOCK + R_SPLIT - 1) / R_SPLIT;
     // Only exact powers of two are supported, and this is checked rather than
     // documented: a silent non-power-of-two would produce boundaries at
     // irregular spacing, which looks like an accuracy bug, not a config bug.
@@ -144,6 +161,24 @@ module fp4_layer #(
         if (M_BLOCK != (1 << MB_LOG2))
             $error("fp4_layer: M_BLOCK must be a power of two, got %0d",
                    M_BLOCK);
+        // THE GEMV CONSTRAINT, WHICH IS NOT OBVIOUS AND IS SILENT WHEN BROKEN.
+        //
+        // With R_SPLIT > 1, tile_sram puts a DIFFERENT k-chunk in each of the
+        // first R rows: segment j reads k = addr + j*SEG. If SEG is not a
+        // multiple of M_BLOCK then the segments sit at different offsets
+        // inside their microscaling blocks, and a boundary counted from
+        // t_cycle -- which is ONE counter for the whole array -- lands at the
+        // wrong point for every segment but the first.
+        //
+        // The failure mode is the bad one: the reduction still returns a
+        // number, every block is still scaled, and the total is simply wrong by
+        // an amount that depends on the offsets. Nothing stalls and nothing
+        // goes X.
+        //
+        // `SEG` is ceil(K_BLOCK/R), the same expression tile_sram uses, so the
+        // two blocks cannot disagree about the geometry.
+        if ((CEIL_KB_R % M_BLOCK) != 0)
+            $error("fp4_layer: M_BLOCK must divide ceil(K_BLOCK/R) or GEMV segment boundaries do not align");
     end
 
     // block_edge MUST BE A PULSE, NOT A LEVEL.

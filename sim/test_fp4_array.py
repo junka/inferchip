@@ -50,6 +50,18 @@ def code_to_value(code: int) -> float:
 def to_signed(value: int, width: int) -> int:
     return value - (1 << width) if value >= (1 << (width - 1)) else value
 
+def gemm_only():
+    """Skip a GEMM-shaped bench when the DUT is configured as a GEMV.
+
+    NOT a convenience skip. With R_SPLIT>1 the array broadcasts A across each
+    segment's columns instead of flowing it right, so a GEMM stimulus is being
+    driven into a machine that no longer speaks GEMM. Running these reported a
+    "skew error" at PE(0,1) -- the right answer to the wrong question.
+    """
+    if int(os.environ.get("R_SPLIT", "1")) != 1:
+        raise cocotb.result.SkipTest("GEMM-only bench, DUT is R_SPLIT>1")
+
+
 
 async def reset(dut):
     dut.rst_n.value = 0
@@ -129,6 +141,7 @@ async def test_single_block_all_ones(dut):
     skew shows up as a column-dependent count (K-2c), which this reads as a
     ragged answer rather than a flat one.
     """
+    gemm_only()
     cocotb.start_soon(Clock(dut.clk, CLK_NS, units="ns").start())
     await reset(dut)
 
@@ -155,6 +168,7 @@ async def test_diagonal_data_proves_the_skew(dut):
     A mesh that mis-skews by one cycle gets the wrong PRODUCT at every PE, not
     just a wrong count.
     """
+    gemm_only()
     cocotb.start_soon(Clock(dut.clk, CLK_NS, units="ns").start())
     await reset(dut)
 
@@ -185,6 +199,7 @@ async def test_row_and_column_exponents_are_per_operand(dut):
     position. Critically, a broadcast would still PASS if all exponents were
     equal, which is exactly why they are made different here.
     """
+    gemm_only()
     cocotb.start_soon(Clock(dut.clk, CLK_NS, units="ns").start())
     await reset(dut)
 

@@ -58,6 +58,9 @@ def main() -> int:
     params = {} if top in ("fp4_pe", "fp4_pe_block") else {"S": side}
     if top in ("fp4_array", "fp4_layer"):
         params["F_BITS"] = int(os.environ.get("F_BITS", "12"))
+        # R_SPLIT has to reach both, or the bench drives a GEMV against a GEMM
+        # DUT -- the same class of harness gap that made fp4_layer look 2x off.
+        params["R_SPLIT"] = int(os.environ.get("R_SPLIT", "1"))
     if top == "fp4_layer":
         # K_BLOCK/N_KB were NOT passed here at first, so the DUT elaborated with
         # tile_sram's defaults (K_BLOCK=64, N_KB=4) while the bench loaded a
