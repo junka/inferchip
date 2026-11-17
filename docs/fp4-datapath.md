@@ -501,21 +501,33 @@ the last missing wire, and it pulls two ways at once:
 | channel | B/step | vs data | overhead | note |
 |---|---|---|---|---|
 | `wide` | 384 | 3.00x | 0.00% | codes + exponents every step |
-| `shared` | 128 | 1.00x | **3.12%** | one exponent-only step per block |
+| `shared` | 128 | 1.00x | **6.25%** | **2** exponent-only steps per block |
 | `hold` | 384 | 3.00x | 0.00% | wide wires, driven at boundaries only |
+
+**`shared` costs 6.25%, not the 3.12% this section first claimed.** A stolen
+step carries `data_bytes` of payload; a block needs `exp_bytes` of exponents, so
+the count is the **ratio** `exp_bits / code_bits` — which is exactly **1 at
+int8** (why the idea looks free) and **2 at FP4**, because the exponent is twice
+the code it scales. The first version of the model charged one step and
+understated the cost by 2x.
+
+**That inverts the naive intuition**, and it is the reason this is worth
+measuring rather than reasoning about: **halving the data makes this channel
+worse**, because the exponent side-band did not shrink with the codes. FP4's win
+is in the codes, and this path pays for the part that did not halve.
 
 **`hold` is not a third option**, and the model says so explicitly because it is
 the one people assume is a third thing: it is `wide` with a switching saving,
 not an area saving.
 
-**Recommendation: `shared`.** A 3x wire is a routing and power cost that
-persists *every cycle*; 3.12% is one number already in the same budget — and it
-is cheap for exactly the reason §4f's rescale was cheap: **the block boundary is
-rare**.
+**Recommendation: still `shared`.** The comparison that matters is against
+`wide`: 3x the operand wire **every cycle** versus 6.25% of the cycles — two
+cycles out of a 32-deep block. The margin is real but thinner than first
+claimed.
 
-**What this does not settle:** whether a stolen step is needed at all. If real
-block exponents fit in 4 bits, E8M0's 8 are wasteful and a narrow wide-wire
-becomes competitive. That needs a measurement of real exponents, which this
+**What this does not settle:** whether the exponent needs 8 bits at all. If real
+block exponents fit in 4, `shared` needs one stolen step instead of two and the
+margin widens back. That needs a measurement of real exponents, which this
 project does not have yet.
 
 ### 4j. Built: `tile_sram` `DATA_W`, so the feeder speaks FP4 codes
