@@ -81,10 +81,20 @@ still is not — but R=2 is 4.8 points worse than claimed, not exactly equal to
 int8's headroom. A 4-bit exponent would recover most of it (`make fp4-exp`
 measured that 4 bits suffice), but that is off the OCP MX spec.
 
-**One way the original number could still be right:** if the loader derives the
-exponent from the weights as they stream (a running `amax` per block is
-computable in the DMA engine), nothing extra crosses L2 and 76.0% stands. That
-is a loader design choice, not a settled fact.
+**The one escape is closed (`make fp4-exp-ded`).** It would have been to derive
+the exponent in the loader, so nothing extra crosses L2. That is impossible: an
+MX scale is a power of two, so two blocks whose entries differ by an exact power
+of two quantise to **bit-identical codes** —
+
+```
+block A: 1.0   / 0.25 = 4   (code 0100)
+block B: 128.0 / 32   = 4   (code 0100)
+```
+
+— and no function of the codes can recover a 7-exponent gap that the codes do
+not contain. Deriving it instead would require streaming **unquantised fp16**
+weights through L2: 16 bits/element to save 0.25. The exponent must be stored,
+so **80.8% is the number.**
 
 ## 2. More arrays does not fix it
 
