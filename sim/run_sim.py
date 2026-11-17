@@ -45,7 +45,8 @@ def main() -> int:
                str(ROOT / "rtl/l2_chain_cached.sv"),
                str(ROOT / "rtl/fp4_pe.sv"),
                str(ROOT / "rtl/fp4_pe_block.sv"),
-               str(ROOT / "rtl/fp4_array.sv")]
+               str(ROOT / "rtl/fp4_array.sv"),
+               str(ROOT / "rtl/fp4_layer.sv")]
     top = os.environ.get("TOP", "sys_array")
     kblock = int(os.environ.get("K_BLOCK", "16"))
     build_dir = ROOT / "sim" / "build" / f"{top}_s{side}"
@@ -55,8 +56,19 @@ def main() -> int:
     # fp4_pe is a single PE: it has W_ACC but no S, so the array-wide default
     # would be an elaboration error rather than a harmless extra parameter.
     params = {} if top in ("fp4_pe", "fp4_pe_block") else {"S": side}
-    if top == "fp4_array":
+    if top in ("fp4_array", "fp4_layer"):
         params["F_BITS"] = int(os.environ.get("F_BITS", "12"))
+    if top == "fp4_layer":
+        # K_BLOCK/N_KB were NOT passed here at first, so the DUT elaborated with
+        # tile_sram's defaults (K_BLOCK=64, N_KB=4) while the bench loaded a
+        # 16-element block. The feeder then streamed 263 steps instead of 23 and
+        # every result came out at ~2x. A harness gap that reads exactly like an
+        # RTL doubling bug.
+        params["K_BLOCK"] = kblock
+        params["N_KB"] = int(os.environ.get("N_KB", "1"))
+        params["M_BLOCK"] = int(os.environ.get("M_BLOCK", "4"))
+        params["LD_WAYS"] = int(os.environ.get("LD_WAYS", "1"))
+        params["DATA_W"] = int(os.environ.get("DATA_W", "4"))
     if top not in ("tile_sram", "a_broadcast", "l2_loader", "l2_cache", "l2_chain_cached"):
         params["W_ACC"] = 32
     if top in ("array_tile", "array_layer", "tile_sram", "multi_array"):
@@ -77,6 +89,17 @@ def main() -> int:
     # the default, and a sweep reports a mismatch that is the harness's fault.
     if top == "fp4_pe_block":
         params["F_BITS"] = int(os.environ.get("F_BITS", "12"))
+    if top == "fp4_layer":
+        # K_BLOCK/N_KB were NOT passed here at first, so the DUT elaborated with
+        # tile_sram's defaults (K_BLOCK=64, N_KB=4) while the bench loaded a
+        # 16-element block. The feeder then streamed 263 steps instead of 23 and
+        # every result came out at ~2x. A harness gap that reads exactly like an
+        # RTL doubling bug.
+        params["K_BLOCK"] = kblock
+        params["N_KB"] = int(os.environ.get("N_KB", "1"))
+        params["M_BLOCK"] = int(os.environ.get("M_BLOCK", "4"))
+        params["LD_WAYS"] = int(os.environ.get("LD_WAYS", "1"))
+        params["DATA_W"] = int(os.environ.get("DATA_W", "4"))
     if top == "tile_sram":
         params["R_SPLIT"] = int(os.environ.get("R_SPLIT", "1"))
     if top in ("tile_sram", "array_layer"):
