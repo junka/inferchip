@@ -483,6 +483,61 @@ Also new: `fp4_pe_block` gains **`start_out`**, because `start` must travel the
 same path as `clear` — it is meaningful only where the boundary it qualifies
 arrives (§4f).
 
+### 4i. The exponent channel: 3x the wire, or 3.1% of the throughput
+
+`tile_sram` now delivers FP4 codes (`DATA_W=4`, §4j below), but nothing carries
+the **block exponent** — and `fp4_array` needs one per lane per operand. That is
+the last missing wire, and it pulls two ways at once:
+
+* **as a wire it is expensive.** An 8-bit E8M0 exponent per lane per operand is
+  **twice the width** of the 4-bit code it scales, so a full side-band is
+  **3x the data traffic** — 128 B/step becomes 384 B/step at S=128.
+* **as information it is nearly free.** An exponent is constant for 32
+  consecutive reduction indices, so per k-block the exponents are **1/32** the
+  size of the codes they describe.
+
+`make fp4-scale` prices the three channels:
+
+| channel | B/step | vs data | overhead | note |
+|---|---|---|---|---|
+| `wide` | 384 | 3.00x | 0.00% | codes + exponents every step |
+| `shared` | 128 | 1.00x | **3.12%** | one exponent-only step per block |
+| `hold` | 384 | 3.00x | 0.00% | wide wires, driven at boundaries only |
+
+**`hold` is not a third option**, and the model says so explicitly because it is
+the one people assume is a third thing: it is `wide` with a switching saving,
+not an area saving.
+
+**Recommendation: `shared`.** A 3x wire is a routing and power cost that
+persists *every cycle*; 3.12% is one number already in the same budget — and it
+is cheap for exactly the reason §4f's rescale was cheap: **the block boundary is
+rare**.
+
+**What this does not settle:** whether a stolen step is needed at all. If real
+block exponents fit in 4 bits, E8M0's 8 are wasteful and a narrow wide-wire
+becomes competitive. That needs a measurement of real exponents, which this
+project does not have yet.
+
+### 4j. Built: `tile_sram` `DATA_W`, so the feeder speaks FP4 codes
+
+`make sim-fp4-sram`. The storage was already word-addressed
+(`WORD_W = 8*LD_WAYS`), so the element width was the only thing hard-coded:
+replacing `8` with `DATA_W` makes it a parameter, and `DATA_W=8` (the default)
+elaborates **bit-identically** — proven by all eight existing int8 sim targets
+still passing.
+
+**`WDEPTH` does not change with element width**, and that is the subtle part: a
+word still holds `LD_WAYS` reduction indices, each just narrower. So a 4-bit
+build has the same number of words at half the bytes — §4g's capacity result —
+without touching any addressing.
+
+**The bench found my own mistake twice.** `test_tile_sram_fp4` first checked row
+`j` against `a_codes[j][t]`, then B column `c` against `b_codes[t][c]`. Both are
+wrong: **the feeder applies the skew to both operands** (`addr = addr_idx - j`
+drives `a_val` and `b_val` alike), so the array receives an already-aligned
+diagonal and lane `j` carries index `gk-j`. The skew is easy to forget precisely
+*because* the module applies it rather than passing it through.
+
 ## 5. What this does NOT decide
 
 - **Whether 4-bit is worth it.** The L2 argument says it makes R=2 affordable
