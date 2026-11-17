@@ -70,7 +70,7 @@ module fp4_layer #(
     // Per-row A block exponent and per-column B block exponent for the block
     // being loaded. Load-side, presented alongside the codes.
     input  wire signed [W_SCALE*S-1:0]       ld_a_exp,
-    input  wire signed [W_SCALE*S-1:0]       ld_b_exp,
+    input  wire signed [W_SCALE*S*R_SPLIT-1:0] ld_b_exp,
     input  wire [2:0]                        kb_ready,
 
     input  wire                              start,
@@ -150,7 +150,16 @@ module fp4_layer #(
     //
     // M_BLOCK is a parameter, not hard-wired 32, because §4c showed block
     // length has no cycle cost -- so it is an accuracy knob and nothing else.
-    localparam int MB_LOG2 = (M_BLOCK <= 1) ? 0 : $clog2(M_BLOCK);
+    // A BLOCK BOUNDARY IS COUNTED IN STEPS, AND IN GEMV ONE STEP IS R INDICES.
+    //
+    // t_cycle counts supplied steps. In GEMM that is one reduction index per
+    // step, so a microscaling block of M_BLOCK indices is M_BLOCK steps. In
+    // GEMV each step delivers R indices (one per segment), so the same block is
+    // M_BLOCK/R steps -- and getting this wrong puts the boundary at the wrong
+    // place on every segment, which shows up as an all-zero result rather than
+    // a small error.
+    localparam int MB_STEPS = M_BLOCK / R_SPLIT;
+    localparam int MB_LOG2 = (MB_STEPS <= 1) ? 0 : $clog2(MB_STEPS);
     // Same geometry as tile_sram's SEG, so a config mismatch is an
     // elaboration error rather than a wrong number.
     localparam int CEIL_KB_R = (K_BLOCK + R_SPLIT - 1) / R_SPLIT;
@@ -193,14 +202,14 @@ module fp4_layer #(
     // So the boundary is qualified by the step that ADVANCES t_cycle: at
     // t_cycle==0 block_edge is true for the step that moves to 1, and only
     // that step sees it.
-    wire at_boundary = (M_BLOCK <= 1) ? 1'b1
+    wire at_boundary = (MB_STEPS <= 1) ? 1'b1
                                      : (t_cycle[MB_LOG2-1:0] == {MB_LOG2{1'b0}});
     wire block_edge = at_boundary && step_en;
     wire clear_w = busy && block_edge;
     // start is the FIRST boundary of the reduction only. t_cycle < M_BLOCK is
     // true for exactly the step that leaves 0, so this stays a pulse as long as
     // block_edge is one.
-    wire start_w = clear_w && (t_cycle < M_BLOCK);
+    wire start_w = clear_w && (t_cycle < MB_STEPS);
 
     // ---- en, INCLUDING THE RESCALE DRAIN TAIL -----------------------------
     // step_en is the feeder's, and it falls when the stream ends. But the last
@@ -216,7 +225,12 @@ module fp4_layer #(
     //
     // Holding `en` past the stream is safe: tile_sram emits zero beyond the
     // reduction, so the extra shifts add nothing.
-    localparam int DRAIN_TAIL = PIPELINE_DEPTH;
+    // THE TAIL LENGTH IS THE SKEW PLUS THE RESCALE PIPELINE, NOT THE PIPELINE
+    // ALONE. The last real boundary is injected at the array's top-left and
+    // still needs 2(S-1) cycles to reach the far PEs; the rescale adds
+    // PIPELINE_DEPTH on top of that. A tail of only PIPELINE_DEPTH let the far
+    // PEs' last block never arrive, which GEMV reported as all zeros.
+    localparam int TAIL_LEN = 2 * (S - 1) + PIPELINE_DEPTH;
     reg [7:0] tail_cnt;
 
     always @(posedge clk) begin
@@ -224,7 +238,7 @@ module fp4_layer #(
             tail_cnt <= 8'd0;
         else if (busy || start)
             tail_cnt <= 8'd0;
-        else if (tail_cnt < DRAIN_TAIL)
+        else if (tail_cnt < TAIL_LEN)
             tail_cnt <= tail_cnt + 8'd1;
     end
 
@@ -232,8 +246,34 @@ module fp4_layer #(
     // keep shifting. `tail_cnt < DRAIN_TAIL` alone is also true BEFORE the
     // stream starts (counter at 0) and that version zeroed the entire run.
     // Qualifying by `!busy` fixes it, and `!step_en` keeps the definition tight.
-    wire in_tail = !busy && !step_en && (tail_cnt < DRAIN_TAIL);
+    wire in_tail = !busy && !step_en && (tail_cnt < TAIL_LEN);
     assign en = step_en || in_tail;
+
+    // ---- the draining clear -----------------------------------------------
+    // clear_w is derived from t_cycle, which STOPS when the stream stops, so
+    // there is no trailing edge and the LAST microscaling block is never
+    // rescaled into acc_row. GEMV exposes it immediately -- gemv_reduce sums
+    // acc_row, so every column came back 0.
+    //
+    // So the wrapper issues one extra clear in the tail, with start_in LOW so it
+    // ACCUMULATES rather than zeroes. It is the first tail cycle: by then the
+    // last real boundary has had 2(S-1) cycles of skew plus the rescale's own
+    // pipeline, which is exactly the window the `en` tail covers.
+    reg tail_cleared;
+    // The draining clear sits at the END of the tail, once the last real
+    // boundary has reached the far PEs. Issuing it on the first tail cycle
+    // rescales a block that is still accumulating.
+    wire drain_clear = !busy && !step_en && !tail_cleared &&
+                       (tail_cnt >= TAIL_LEN - 1);
+
+    always @(posedge clk) begin
+        if (!rst_n || busy || start)
+            tail_cleared <= 1'b0;
+        else if (drain_clear)
+            tail_cleared <= 1'b1;
+    end
+
+    wire fp4_clear = clear_w || drain_clear;
     // AND THE TAIL MUST ADD NOTHING. Holding `en` re-enables the PEs, and
     // tile_sram still presents index K-1 to the skewed rows on those cycles
     // (its end test is `gk-j >= K`, which is satisfied later for larger j).
@@ -241,30 +281,32 @@ module fp4_layer #(
     // extra MAC, from exactly that repeat. Masking the operands to zero keeps
     // the shift and the rescale pipeline running while contributing nothing.
     wire [DATA_W*S-1:0] a_step = in_tail ? {DATA_W*S{1'b0}} : a_pack;
-    wire [DATA_W*S-1:0] b_step = in_tail ? {DATA_W*S{1'b0}} : b_pack;
+    wire [DATA_W*S*R_SPLIT-1:0] b_step =
+        in_tail ? {DATA_W*S*R_SPLIT{1'b0}} : b_pack;
 
     // ---- the block exponent, held for the duration of its block -----------
     // The exponent arrives with the k-block load but is needed M_BLOCK steps
     // later, so it is latched at each block boundary. This is the layer-level
     // equivalent of fp4_pe_block's blk_exp: the scale travels with the data.
-    reg signed [W_SCALE*S-1:0] a_exp_q, b_exp_q;
+    reg signed [W_SCALE*S-1:0]           a_exp_q;
+    reg signed [W_SCALE*S*R_SPLIT-1:0]   b_exp_q;
 
     always @(posedge clk) begin
         if (!rst_n) begin
             a_exp_q <= {W_SCALE*S{1'b0}};
-            b_exp_q <= {W_SCALE*S{1'b0}};
+            b_exp_q <= {W_SCALE*S*R_SPLIT{1'b0}};
         end else if (clear_w) begin
             a_exp_q <= ld_a_exp;
             b_exp_q <= ld_b_exp;
         end
     end
 
-    fp4_array #(.S(S), .W_ACC(W_ACC), .F_BITS(F_BITS),
+    fp4_array #(.S(S), .W_ACC(W_ACC), .F_BITS(F_BITS), .R_SPLIT(R_SPLIT),
                 .W_SCALE(W_SCALE)) u_array (
         .clk           (clk),
         .rst_n         (rst_n),
         .start         (start_w),
-        .clear         (clear_w),
+        .clear         (fp4_clear),
         .en            (en),
         .a_code_packed (a_step),
         .b_code_packed (b_step),
@@ -274,20 +316,76 @@ module fp4_layer #(
     );
 
     // ---- drain ------------------------------------------------------------
-    // acc_drain is UNCHANGED. It slices W_ACC*S bits per row and never looks at
-    // a scale, so it needs no knowledge that the value is in 2**-F_BITS units.
-    // The caller interprets the unit; the drain only moves bits.
-    acc_drain #(.S(S), .W_ACC(W_ACC)) u_drain (
-        .clk         (clk),
-        .rst_n       (rst_n),
-        .acc_packed  (acc_packed),
-        .drain       (drain),
-        .drain_busy  (drain_busy),
-        .drain_row   (drain_row),
-        .drain_data  (drain_data),
-        .drain_valid (drain_valid),
-        .drain_done  (drain_done)
-    );
+    // NUMERICALLY AGNOSTIC, BOTH OF THEM. acc_drain slices W_ACC*S bits per
+    // row; gemv_reduce adds R rows. Adding values in 2**-F_BITS units gives a
+    // value in 2**-F_BITS units, so the caller still interprets the unit and
+    // neither block knows what an e2m1 code is. That is MEASURED, not assumed:
+    // test_fp4_layer asserts the drained integers equal the exact result times
+    // 2**F_BITS.
+    generate
+        if (R_SPLIT == 1) begin : G_GEMM_DRAIN
+            acc_drain #(.S(S), .W_ACC(W_ACC)) u_drain (
+                .clk         (clk),
+                .rst_n       (rst_n),
+                .acc_packed  (acc_packed),
+                .drain       (drain),
+                .drain_busy  (drain_busy),
+                .drain_row   (drain_row),
+                .drain_data  (drain_data),
+                .drain_valid (drain_valid),
+                .drain_done  (drain_done)
+            );
+        end else begin : G_GEMV_DRAIN
+            // Walk the R partial rows out one per cycle and add them.
+            // Straight from array_layer.sv: the reduction is identical whether
+            // the partial sums are int8 or e2m1.
+            localparam int RW2 = (S <= 2) ? 1 : $clog2(S);
+
+            reg  [7:0]  row_r;
+            reg         active_r;
+
+            wire signed [W_ACC*S-1:0] row_data =
+                acc_packed[W_ACC*S*row_r[RW2-1:0] +: W_ACC*S];
+
+            wire        out_valid_w;
+            wire [7:0]  out_row_w;
+            wire signed [W_ACC*S-1:0] out_data_w;
+            wire        reduce_done;
+
+            always @(posedge clk) begin
+                if (!rst_n) begin
+                    row_r    <= 8'd0;
+                    active_r <= 1'b0;
+                end else if (drain) begin
+                    active_r <= 1'b1;
+                    row_r    <= 8'd0;
+                end else if (active_r) begin
+                    if (row_r == R_SPLIT - 1)
+                        active_r <= 1'b0;
+                    else
+                        row_r <= row_r + 8'd1;
+                end
+            end
+
+            assign drain_busy  = active_r;
+            assign drain_valid = out_valid_w;
+            assign drain_data  = out_data_w;
+            assign drain_done  = reduce_done;
+            assign drain_row   = 8'd0;   // GEMV produces exactly one row
+
+            gemv_reduce #(.S(S), .W_ACC(W_ACC), .R(R_SPLIT)) u_reduce (
+                .clk       (clk),
+                .rst_n     (rst_n),
+                .in_valid  (active_r),
+                .in_row    (row_r),
+                .in_data   (row_data),
+                .out_valid (out_valid_w),
+                .out_row   (out_row_w),
+                .out_data  (out_data_w),
+                .done_r    (reduce_done)
+            );
+        end
+    endgenerate
 
     // ---- done -------------------------------------------------------------
     // `busy` falls when the feeder has streamed the last step. done pulses one
@@ -303,7 +401,18 @@ module fp4_layer #(
             done <= 1'b0;
             if (start)
                 started_r <= 1'b1;
-            else if (started_r && !busy) begin
+            // done MUST WAIT FOR THE TAIL, unlike array_layer.
+            //
+            // array_layer can pulse done the cycle busy falls, because its
+            // accumulators are final then. Here the last microscaling block is
+            // still travelling to the far PEs (2S-2 cycles of skew) and then
+            // through the rescale pipeline, and fp4_layer issues its draining
+            // clear at the END of that window. A done at "busy fell" let the
+            // bench pulse drain 8 cycles too early and read an acc_row that had
+            // not been written yet -- the all-zero GEMV result.
+            //
+            // So done is deferred until the tail has actually finished.
+            else if (started_r && !busy && tail_cleared) begin
                 done      <= 1'b1;
                 started_r <= 1'b0;
             end
