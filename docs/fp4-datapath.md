@@ -574,11 +574,53 @@ drives `a_val` and `b_val` alike), so the array receives an already-aligned
 diagonal and lane `j` carries index `gk-j`. The skew is easy to forget precisely
 *because* the module applies it rather than passing it through.
 
+### 4k. Built: `rtl/fp4_layer.sv` — and GEMV exposed four bugs GEMM could not
+
+`make sim-fp4-layer` (GEMM) and `make sim-fp4-layer-gemv`. The whole FP4
+reduction: feeder -> mesh -> drain, and in GEMV a `gemv_reduce` that sums the R
+partial rows back into one.
+
+**Both `acc_drain` and `gemv_reduce` needed ZERO changes**, for the same reason:
+neither looks at a scale. One slices `W_ACC*S` bits per row, the other adds R
+rows, and adding values in `2**-F_BITS` units gives a value in `2**-F_BITS`
+units. That is measured, not argued — the GEMM bench asserts the drained
+integers equal the exact result times `2**F_BITS`.
+
+**GEMV is the mode the 4-bit project exists for** (§1e: R=2 doubles the array
+ceiling and was affordable only once the weights halved), so it needed a real
+bench — and it found **four separate bugs, every one of which returned a
+plausible number rather than crashing**:
+
+1. **`gemv_reduce` was never instantiated.** The drain was `acc_drain`
+   unconditionally, so GEMV walked S rows through a one-row path.
+2. **The block boundary was counted in the wrong unit.** `t_cycle` counts
+   *steps*. In GEMM a step is one reduction index; in GEMV a step delivers R
+   indices, so a block of `M_BLOCK` indices is `M_BLOCK/R` steps.
+3. **The tail is the skew PLUS the pipeline.** The last boundary is injected at
+   the array's top-left and needs `2(S-1)` cycles to reach the far PEs before
+   the rescale stages run. A tail of `PIPELINE_DEPTH` alone lost the far PEs'
+   last block.
+4. **`done` must wait for the tail.** `array_layer` can pulse `done` when `busy`
+   falls; here the accumulator is not final then, and an early `done` let the
+   caller read an unwritten `acc_row` — a clean all-zero vector,
+   indistinguishable from a dead datapath.
+
+**Why GEMM caught none of them:** it reads `acc_row` after several boundaries
+and never sums partial rows, so (2) and (3) are invisible and (1) and (4) are
+never exercised.
+
+R=2 and R=4 verified at S=4 and S=8. R=4 needed one more fix: at
+`R_SPLIT=4, M_BLOCK=4` a step carries a whole block, `MB_LOG2` collapses to 0,
+and `t_cycle[MB_LOG2-1:0]` becomes the illegal range `[-1:0]`. The boundary test
+is now `(t_cycle & (MB_STEPS-1)) == 0`, which needs no special case and gives
+the right semantics at every point.
+
 ## 5. What this does NOT decide
 
 - **Whether 4-bit is worth it.** The L2 argument says it makes R=2 affordable
-  (76% vs 152%). The accuracy chain now says the per-block error survives
-  dilution through a residual proxy — but that proxy's key parameter (the
+  (**80.8%** vs int8's 152% — `make fp4-l2`; §1e's original 76.0% counted weight
+  bits only). The accuracy chain says the per-block error survives dilution
+  through a residual proxy — but that proxy's key parameter (the
   update-to-stream ratio) is an assumption, not this model's number.
 - **Which FP4 variant.** `precision.py` implements MX (E8M0 shared block
   exponent) and mentions NVFP4 (FP8 block scale). They are different hardware.
@@ -614,14 +656,22 @@ diagonal and lane `j` carries index `gk-j`. The skew is easy to forget precisely
 5. ~~Resolve the block scale (§4b)~~ — **done.** §4d (order free, ≥12 fractional
    bits), §4e (two accumulators, not 80), §4f (no cycles; pipelined depth 34),
    and §4c retracted (no block-length penalty to reconcile).
+6. ~~Connect it~~ — **done.** §4g/§4j (nibble-packed `tile_sram` port, default
+   `DATA_W=8` bit-identical), §4k (`fp4_layer`: feeder → mesh → drain, GEMM and
+   GEMV, R=2 and R=4 reduced to one row).
 
-**The FP4 datapath now exists end to end as RTL**: `fp4_pe` → `fp4_pe_block` →
-`fp4_array`, 12 benches green across S=4/8/16 and F_BITS=4/8/12/16. What it is
-*not* yet is connected: `fp4_array` has no feeder and no drain, so it cannot be
-driven by `l2_chain` or sequenced by `tile_seq`. That plumbing — a nibble-packed
-`tile_sram` port and an `acc_drain` that speaks 2**-F_BITS — is the next piece,
-and it is genuinely mechanical, which is the point of having settled the PE
-first.
+**The FP4 datapath now exists end to end and is driven by a real feeder**:
+`fp4_pe` → `fp4_pe_block` → `fp4_array` → `fp4_layer`, with
+`make sim-fp4-layer` and `make sim-fp4-layer-gemv` as the composition checks.
+`acc_drain` and `gemv_reduce` both needed zero changes, because neither looks at
+a scale.
+
+**What it is still not** is *sequenced*: `fp4_layer` runs one k-block reduction.
+`tile_seq` walks a whole layer's tiles and `l2_chain` supplies them; neither
+speaks to `fp4_layer` yet. That is the remaining integration, and unlike the
+pe-array work it is a genuine change of shape — `tile_seq`'s tile walk assumes
+the int8 accumulator contract, and §4k's four GEMV bugs are a warning about how
+much a shape mismatch can hide.
 
 Step 2 turned out not to kill the path, which was the point of doing it first:
 the cost of finding out was an afternoon of numpy, and the alternative was a
