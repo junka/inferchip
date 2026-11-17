@@ -445,6 +445,44 @@ cycle penalty: the FP4 path can have short blocks *and* a wide load port.
 point, so only the **B (weight) ports** pack. A packs only if activations go to
 FP8/FP4, which `precision.py` supports but the design point does not use.
 
+### 4h. Built: `rtl/fp4_array.sv` — and the block exponent cannot be broadcast
+
+`make sim-fp4-array`. The PE and the block boundary were both tested in
+isolation, where **skew does not exist**. The mesh is where it does, and it
+produces the one structural finding this 4-bit detour was worth taking.
+
+**The skew is 254 cycles; the block is 32.** At S=128 the mesh is `2S-2 = 254`
+cycles deep, which is **eight microscaling blocks**. PE(0,0) is working on block
+`i+7` while PE(127,127) is still on block `i`. So the obvious implementation —
+hold one block exponent "constant while it is constant" — hands most of the
+array the **wrong scale**. Each exponent has to travel the mesh exactly like the
+operand it belongs to: A's flows right with A, B's flows down with B, and each
+PE sums the two it receives. Same skew, same arrival, no broadcast.
+
+**The exponent mesh is wider than the data mesh.** A PE now sees 4+4 data bits
+and 8+8 exponent bits — **24 against int8's 16**. FP4 halves the data and still
+widens the mesh **1.5x**. At S=128 the exponent registers alone are **32 KB,
+25% of the accumulator state**. §2's "18 occurrences of `[7:0]`" was the wrong
+thing to count: the widths shrink, the *number of nets per edge* grows.
+
+**Two bugs the bench found, and S=4 would not have:**
+
+* `b_exp_v` was a **wire** while `b_v` was a **register**, so B's exponent
+  arrived at PE(r,c) `r` cycles early. At S=4 the offset stayed inside one block
+  and every index lined up; at S=8 PE(4,0) was scaled from the wrong `k` and
+  read *exactly half* the right answer. Both exponent paths are now registers.
+* The test's own exponent pattern was wrong at S=16: `E_B = c+1` asks for
+  `2^17 x 4 x 2 x 2^12 = 2^32`, past int32. The DUT saturated correctly; the
+  test was at fault.
+
+**So three sizes are in the target, not one.** S=4 passes both bugs. That is a
+general lesson this bench cost an hour to learn: a mesh test at the smallest
+size tests the wiring, not the skew.
+
+Also new: `fp4_pe_block` gains **`start_out`**, because `start` must travel the
+same path as `clear` — it is meaningful only where the boundary it qualifies
+arrives (§4f).
+
 ## 5. What this does NOT decide
 
 - **Whether 4-bit is worth it.** The L2 argument says it makes R=2 affordable
@@ -465,6 +503,11 @@ FP8/FP4, which `precision.py` supports but the design point does not use.
   no skew-vs-block-length trade: RTL measures a k-block's marginal cost as
   `K_BLOCK`, and `make cycles` shows block-32 slightly *faster* than block-256
   at every shape. Block length is an accuracy choice, free to be 32.
+- **Whether the 1.5x-wider exponent mesh matters at S=128 (§4h).** The mesh now
+  carries 24 bits per edge against int8's 16, and the exponent registers alone
+  are 32 KB. That is a wiring cost this doc has *counted* but not yet *priced*
+  — the place it would show up is `make area` and `make timing` on the real
+  array, neither of which has been run for `fp4_array`.
 
 ## 6. Recommended order of work, if this is picked up
 
@@ -475,19 +518,19 @@ FP8/FP4, which `precision.py` supports but the design point does not use.
    update-to-stream ratio.
 3. ~~Then one PE~~ — **done**, `make sim-fp4-pe`. Five benches, all `==`. The
    tolerance list §4 budgeted does not exist.
-4. **Only then** the mesh and the feeder, whose changes are mechanical once the
-   PE is settled.
+4. ~~The mesh and the feeder~~ — **done.** §4g (nibbles are free, and buy 2x
+   `LD_WAYS`), §4h (`fp4_array`: the exponent must travel, not broadcast).
 5. ~~Resolve the block scale (§4b)~~ — **done.** §4d (order free, ≥12 fractional
    bits), §4e (two accumulators, not 80), §4f (no cycles; pipelined depth 34),
    and §4c retracted (no block-length penalty to reconcile).
 
-**The next real piece of work is item 4**: the mesh and the feeder for the FP4
-datapath. The PE is settled and §4c removed the block-length question from the
-critical path, so what is left is mechanical — a nibble-packed feeder word
-(two codes per byte changes the read mux, §2) and a decoded-operand mesh
-(`[7:0]` lanes become `[3:0]`). The one genuinely open choice there is whether
-the feeder packs nibbles or widens words to hold one code each, and that is a
-bandwidth-vs-mux question the existing `LD_WAYS` machinery already frames.
+**The FP4 datapath now exists end to end as RTL**: `fp4_pe` → `fp4_pe_block` →
+`fp4_array`, 12 benches green across S=4/8/16 and F_BITS=4/8/12/16. What it is
+*not* yet is connected: `fp4_array` has no feeder and no drain, so it cannot be
+driven by `l2_chain` or sequenced by `tile_seq`. That plumbing — a nibble-packed
+`tile_sram` port and an `acc_drain` that speaks 2**-F_BITS — is the next piece,
+and it is genuinely mechanical, which is the point of having settled the PE
+first.
 
 Step 2 turned out not to kill the path, which was the point of doing it first:
 the cost of finding out was an afternoon of numpy, and the alternative was a
