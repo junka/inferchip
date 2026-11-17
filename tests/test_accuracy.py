@@ -359,3 +359,45 @@ def test_scale_channel_worse_at_fp4_than_int8():
     assert abs(i8 - 1.0 / 32) < 1e-12
     assert abs(f4 - 2.0 / 32) < 1e-12
     assert abs(f4 / i8 - 2.0) < 1e-12
+
+
+def test_block_exponent_span_is_small_but_outlier_driven():
+    """The measured exponent span, and the fact that outliers drive it.
+
+    `make fp4-exp` claims a 4-bit exponent would suffice on the accuracy
+    model's own weight distribution. That is a 2x claim about the `shared`
+    channel's cost (§4i), so it is pinned here: if the quantiser's block
+    scaling ever changed -- or the fixture's outlier assumption drifted -- the
+    claim would silently stop being true.
+    """
+    from model.fp4_exp_bits import exponent_span, outlier_weights
+
+    r = exponent_span(outlier_weights(), block=32)
+    assert r["span"] <= 8, (
+        f"weight exponent span is {r['span']}, wider than expected; the "
+        f"4-bit-suffices claim rests on it being small")
+    assert r["bits_needed"] <= 4
+
+    # Activations are tighter than weights: they have no 20x outliers here.
+    rng_span = exponent_span(
+        __import__("numpy").random.default_rng(7).normal(0, 1, (32, 512)) + 0.5,
+        block=32)
+    assert rng_span["span"] <= r["span"]
+
+
+def test_block_exponent_span_moves_with_outlier_strength():
+    """The span is outlier-driven, which is the caveat the report states.
+
+    A flat span would mean the measurement says nothing about real weights; a
+    monotone one means the sensitivity sweep is meaningful and the finding
+    transfers as a RATE even though the absolute numbers do not.
+    """
+    from model.fp4_exp_bits import exponent_span, outlier_weights
+
+    spans = [exponent_span(outlier_weights(outlier_mult=m), block=32)["span"]
+             for m in (5, 20, 100, 1000)]
+    assert spans == sorted(spans), (
+        f"span should grow with outlier strength, got {spans}")
+    # Even at 1000x the span stays inside 4 bits -- that is what makes the
+    # finding robust enough to report at all.
+    assert spans[-1] <= 16
