@@ -63,6 +63,29 @@ against 147 at R=1.
 So the lever is **precision, not the split**. 4-bit weights halve the L2 rate,
 which puts 4-bit + R=2 at 76% — the same headroom int8 + R=1 has today.
 
+**Correction (`make fp4-l2`): that 76% is 4.00-bit arithmetic; with the MX
+block exponent counted the figure is 80.8%.** The table above counts weight
+bits only, but an MX block also needs a shared exponent, and it rides this same
+L2 path:
+
+| scheme | bits/elem | B/cyc | % of density |
+|---|---|---|---|
+| int8, R=1 | 8.00 | 1,920 | 76.0% |
+| int8, R=2, W=2 | 8.00 | 3,840 | 152.0% — not buildable |
+| fp4, R=2 (exponent free) | 4.00 | 1,920 | 76.0% |
+| **fp4 + E8M0, R=2** | **4.25** | **2,040** | **80.8%** |
+| fp4 + 4-bit exp, R=2 | 4.12 | 1,980 | 78.4% |
+
+**The conclusion stands** — 80.8% is still under 100% and int8 + R=2 at 152%
+still is not — but R=2 is 4.8 points worse than claimed, not exactly equal to
+int8's headroom. A 4-bit exponent would recover most of it (`make fp4-exp`
+measured that 4 bits suffice), but that is off the OCP MX spec.
+
+**One way the original number could still be right:** if the loader derives the
+exponent from the weights as they stream (a running `amax` per block is
+computable in the DMA engine), nothing extra crosses L2 and 76.0% stands. That
+is a loader design choice, not a settled fact.
+
 ## 2. More arrays does not fix it
 
 | Arrays | Batch | tok/s | DRAM needed |
