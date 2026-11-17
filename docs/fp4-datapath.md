@@ -525,10 +525,34 @@ not an area saving.
 cycles out of a 32-deep block. The margin is real but thinner than first
 claimed.
 
-**What this does not settle:** whether the exponent needs 8 bits at all. If real
-block exponents fit in 4, `shared` needs one stolen step instead of two and the
-margin widens back. That needs a measurement of real exponents, which this
-project does not have yet.
+**Does the exponent need 8 bits? Measured: no — 3 is enough — and it is
+probably not worth acting on.** `make fp4-exp`, block 32, on the same synthetic
+outlier-bearing weights §3 uses:
+
+| tensor | exponent range | span | bits |
+|---|---|---|---|
+| weights | [-2, 4] | 6 | **3** |
+| activations | [-2, 0] | 2 | 2 |
+
+Sensitivity to the one assumption that could break that (outlier strength):
+
+| outlier x | 5 | 10 | 20 | 50 | 100 | 1000 |
+|---|---|---|---|---|---|---|
+| span | 4 | 5 | 6 | 7 | 8 | 12 |
+| bits | 3 | 3 | 3 | 3 | 4 | 4 |
+
+Even at **1000x** the span is 12, inside 4 bits. So a 4-bit exponent would halve
+`shared`'s cost back to **3.12%**.
+
+**But 8 bits is what the OCP MX spec carries.** Narrowing it is a **format**
+change that puts this project off-spec for MXFP4 and breaks interop with
+anything that produces standard MX blocks. A 3.12% saving is not worth that, so
+the finding is worth *knowing* and not worth *acting on*.
+
+**The weights are synthetic**, which the module states first rather than last:
+every number is a statement about this distribution. What transfers is the
+**rate** — roughly one bit of span per 5x of outlier strength — not the absolute
+value.
 
 ### 4j. Built: `tile_sram` `DATA_W`, so the feeder speaks FP4 codes
 
