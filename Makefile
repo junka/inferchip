@@ -1,0 +1,78 @@
+PY ?= python3
+PYTEST ?= $(PY) -m pytest
+
+.PHONY: help budget area power cycles cycles-check synth synth-sky130 sim sim-tile sim-layer sim-vl sim-vl-128 sim-all json test lint clean
+
+help:
+	@echo "infchip — stage 0 (model + spec)"
+	@echo ""
+	@echo "  make budget   memory floor derivation"
+	@echo "  make area     area, power, cost"
+	@echo "  make power    alias for make area"
+	@echo "  make cycles   cycle-level model (stage 1)"
+	@echo "  make cycles-check  measure RTL cycles vs the model (the closed loop)"
+	@echo "  make synth    Yosys synthesis: cell counts, MAC-area check"
+	@echo "  make synth-sky130  same, with real Sky130 cell areas"
+	@echo "  make sim      systolic-array RTL testbench (S=8)"
+	@echo "  make sim-tile array + SRAM feeder testbench"
+	@echo "  make sim-layer gapless multi-k reduction testbench"
+	@echo "  make sim-vl   Verilator C++ bench (S=8, scales to 128)"
+	@echo "  make sim-all  all RTL testbenches"
+	@echo "  make json     both reports, plus machine-readable JSON"
+	@echo "  make test     run the pytest suite"
+	@echo "  make lint     python syntax check"
+	@echo "  make clean    remove build output"
+
+budget:
+	$(PY) -m model.budget
+
+area:
+	$(PY) -m model.area_power
+
+power: area
+
+cycles:
+	$(PY) -m model.cycles_report
+
+sim:
+	$(PY) sim/run_sim.py
+
+sim-tile:
+	TOP=array_tile $(PY) sim/run_sim.py
+
+sim-layer:
+	TOP=array_layer K_BLOCK=16 N_KB=3 $(PY) sim/run_sim.py
+
+# Verilator C++ bench: scales to S=128, where Icarus gives up.
+sim-vl:
+	$(PY) sim/run_verilator_tb.py
+
+sim-vl-128:
+	ARRAY_S=128 $(PY) sim/run_verilator_tb.py
+
+# The closed loop: measured cycles vs predicted, same shape.
+cycles-check:
+	$(PY) sim/run_cycles_check.py
+
+# Yosys synthesis: generic cell/transistor counts for a PE and small arrays.
+# Gives an independent estimate of area_power.mac_um2 (the largest cost term).
+synth:
+	$(PY) sim/run_synth.py
+
+synth-sky130:
+	$(PY) sim/synth_sky130.py
+
+json:
+	$(PY) -m model.area_power --json
+	$(PY) -m model.cycles_report --json
+
+sim-all: sim sim-tile sim-layer
+
+test:
+	$(PYTEST) -q tests
+
+lint:
+	$(PY) -m compileall -q model sim tests
+
+clean:
+	rm -rf sim/build sim/synth sim/results.xml sim/obj_*
