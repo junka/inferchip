@@ -1,0 +1,13 @@
+# Editor and OS noise
+.DS_Store
+*.swp
+
+# Python caches
+__pycache__/
+# Simulator build output
+sim/build/
+sim/obj_s*/
+sim/obj_cyc_*/
+sim/synth/
+sim/results.xml
+
